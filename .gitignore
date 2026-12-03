@@ -1,4 +1,5 @@
 bin/
+/lib/
 !bin/nssm.exe
 logs/
 captures/

@@ -1153,7 +1153,8 @@ SOFTWARE.
 ================================================================================
 PART 2: Zeek
 
-Linux: the Zeek 8.0.10 packages in the release zip and the Docker image.
+Linux: the Zeek 8.0.10 runtime bundled in the sensor package, the Linux tarball and
+the Docker image.
 Windows: the Zeek runtime installed with the sensor.
 ================================================================================
 
@@ -2390,7 +2391,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
-Linux Zeek packages only: Spicy (LICENSE)
+Linux bundled Zeek only: Spicy (LICENSE)
 --------------------------------------------------------------------------------
 
 Copyright (c) 2020-now by the Zeek Project through the International
@@ -2427,7 +2428,7 @@ Note that some files in the distribution carry their own copyright
 notices, see 3rdparty/LICENSE.3rdparty.
 
 --------------------------------------------------------------------------------
-Linux Zeek packages only: software bundled with Spicy (LICENSE.3rdparty)
+Linux bundled Zeek only: software bundled with Spicy (LICENSE.3rdparty)
 --------------------------------------------------------------------------------
 
 ================================================================================

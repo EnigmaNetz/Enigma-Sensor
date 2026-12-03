@@ -18,7 +18,6 @@
     "upload": false
   },
   "zeek": {
-    "path": "/opt/zeek/bin/zeek",
     "sampling_percentage": 100
   },
   "load_test": {

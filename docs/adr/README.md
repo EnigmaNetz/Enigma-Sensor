@@ -13,3 +13,4 @@ supersede it with a new one and mark the old one `Superseded by NNNN`.
 | [0003](0003-typed-records-upload-contract.md) | Upload typed records over a contract owned by Enigma-Publisher | Accepted |
 | [0004](0004-retry-then-buffer-uploads-on-disk.md) | Retry, then buffer failed uploads on disk | Accepted |
 | [0005](0005-subnet-exclusion-fails-closed.md) | Subnet exclusion fails closed | Accepted |
+| [0006](0006-bundle-zeek-in-the-linux-package.md) | Bundle Zeek in the Linux package | Accepted |

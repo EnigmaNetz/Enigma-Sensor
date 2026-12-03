@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # Container-based install test for the Linux release layout.
 #
-# Proves the shipped release zip installs Zeek from the bundled debs at
-# installer/linux/zeek/ubuntu-<release>/ without ever reaching the OpenSUSE Build
-# Service, which is blackholed at the container's network layer for every run
-# below, and that it upgrades a host an earlier release installed.
+# Proves the release installs a sensor package that carries its own Zeek 8.0.10 at
+# /usr/local/lib/enigma-sensor/zeek, that the sensor processes a capture with that Zeek,
+# and that the installer never installs, removes or changes a system Zeek: /opt/zeek, Zeek
+# packages, apt holds and apt sources are byte-identical before and after, on a clean host,
+# on a host with a newer held Zeek and poisoned Zeek search paths, and on hosts an earlier
+# release installed. The OpenSUSE Build Service is blackholed for every run.
 #
 # Usage: bash scripts/test-linux-install.sh   (no arguments, any cwd)
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
-BUNDLE_DIR="$REPO_ROOT/installer/linux/zeek"
-BUNDLE_RELEASES="22.04 24.04"
+ZEEK_DEB_DIR="$REPO_ROOT/installer/linux/zeek/ubuntu-22.04"
+SYNTHETIC_PCAP="$REPO_ROOT/internal/records/testdata/synthetic.pcap"
+BUNDLE_PREFIX=./usr/local/lib/enigma-sensor/zeek
 
 TEST_API_KEY="citest"
 TEST_NETWORK_ID="ci-test-network"
@@ -36,14 +39,33 @@ mark_value() {
   printf '%s\n' "$1" | sed -n "s/^MARK $2=//p" | tail -n 1
 }
 
-RELEASE_DIR=""
-OLD_ZEEK_DIR=""
-cleanup() {
-  if [ -n "$RELEASE_DIR" ] && [ -d "$RELEASE_DIR" ]; then
-    rm -rf "$RELEASE_DIR"
+# expect_mark <output> <mark> <expected value> <check label>
+expect_mark() {
+  local got
+  got=$(mark_value "$1" "$2")
+  if [ "$got" = "$3" ]; then
+    pass "$4"
+  else
+    fail "$4" "$2: got '${got:-<no marker>}', expected '$3'"
   fi
-  if [ -n "$OLD_ZEEK_DIR" ] && [ -d "$OLD_ZEEK_DIR" ]; then
-    rm -rf "$OLD_ZEEK_DIR"
+}
+
+# expect_same <output> <mark> <check label>: <mark>_before and <mark>_after match and are set.
+expect_same() {
+  local before after
+  before=$(mark_value "$1" "${2}_before")
+  after=$(mark_value "$1" "${2}_after")
+  if [ -n "$before" ] && [ "$before" = "$after" ]; then
+    pass "$3"
+  else
+    fail "$3" "${2}: before '${before:-<no marker>}', after '${after:-<no marker>}'"
+  fi
+}
+
+WORK_DIR=""
+cleanup() {
+  if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+    rm -rf "$WORK_DIR"
   fi
 }
 trap cleanup EXIT
@@ -51,7 +73,7 @@ trap cleanup EXIT
 # --- Prerequisites -----------------------------------------------------------
 # A missing prerequisite is a hard error, never a silently skipped phase.
 missing=""
-for tool in go docker dos2unix fakeroot; do
+for tool in go docker dos2unix fakeroot dpkg-deb sha256sum git python3; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     missing="$missing $tool"
   fi
@@ -60,20 +82,18 @@ if [ -n "$missing" ]; then
   echo "ERROR: missing required tools:$missing"
   echo "       Install them and re-run, for example:"
   echo "       sudo apt-get update && sudo apt-get install -y dos2unix fakeroot"
-  echo "       Go 1.27+ and Docker must also be on PATH."
+  echo "       Go 1.27+ and Docker must also be on PATH. Building the package runs the"
+  echo "       bundled zeek, which needs libmaxminddb0, libzmq5 and libkrb5-3."
   exit 1
 fi
 
-# --- Phase 1: build the release layout ---------------------------------------
-echo "=== Phase 1: build the release layout ==="
+WORK_DIR=$(mktemp -d)
+
+# --- Phase 1: build and check the release layout ------------------------------
+echo "=== Phase 1: build and check the release layout ==="
 
 cd "$REPO_ROOT"
-mkdir -p bin
-GOOS=linux GOARCH=amd64 go build -o bin/enigma-sensor-linux ./cmd/enigma-sensor
 (cd "$REPO_ROOT/installer/debian" && bash build-deb.sh)
-
-RELEASE_DIR=$(mktemp -d)
-cp "$REPO_ROOT/installer/install-enigma-sensor.sh" "$RELEASE_DIR/"
 
 # Pick the deb just built by its version: bin/ is a scratch directory, and an
 # older build left there would otherwise sort first.
@@ -83,178 +103,450 @@ if [ ! -e "$SENSOR_DEB" ]; then
   echo "ERROR: no sensor deb produced at $SENSOR_DEB"
   exit 1
 fi
-cp "$SENSOR_DEB" "$RELEASE_DIR/"
 
-# The release zip keeps the Zeek debs in a zeek/ subdirectory so the installer's
-# top-level *.deb glob cannot mistake one for the sensor package, with one set
-# and its SHA256SUMS manifest per Ubuntu build channel. Mirrors the cp in
-# build-artifacts-reusable.yml.
-mkdir -p "$RELEASE_DIR/zeek"
-for release in $BUNDLE_RELEASES; do
-  src="$BUNDLE_DIR/ubuntu-$release"
-  if [ -d "$src" ]; then
-    cp -r "$src" "$RELEASE_DIR/zeek/"
-  fi
-  bundle_debs=("$RELEASE_DIR/zeek/ubuntu-$release"/*.deb)
-  if [ -e "${bundle_debs[0]}" ]; then
-    pass "release layout contains bundled Zeek debs under zeek/ubuntu-$release/"
+# Mirrors "Prepare release zip" in build-artifacts-reusable.yml: the installer and the
+# sensor package, and no Zeek packages.
+RELEASE_DIR="$WORK_DIR/release"
+mkdir -p "$RELEASE_DIR"
+cp "$REPO_ROOT/installer/install-enigma-sensor.sh" "$SENSOR_DEB" "$RELEASE_DIR/"
+
+deb_listing=$(dpkg-deb -c "$SENSOR_DEB")
+# Prints the mode column of the entry at path $1 in the listing.
+deb_mode() {
+  printf '%s\n' "$deb_listing" | awk -v p="$1" '$6 == p { print $1 }'
+}
+
+if [ "$(deb_mode "$BUNDLE_PREFIX/bin/zeek")" = "-rwxr-xr-x" ]; then
+  pass "package ships the bundled zeek executable (0755)"
+else
+  fail "package ships the bundled zeek executable (0755)" \
+    "mode of $BUNDLE_PREFIX/bin/zeek is '$(deb_mode "$BUNDLE_PREFIX/bin/zeek")'"
+fi
+if [ "$(deb_mode "$BUNDLE_PREFIX/share/zeek/base/init-bare.zeek")" = "-rw-r--r--" ]; then
+  pass "package ships the bundled Zeek scripts"
+else
+  fail "package ships the bundled Zeek scripts" "no $BUNDLE_PREFIX/share/zeek/base/init-bare.zeek"
+fi
+for dir in lib/zeek/plugins lib/zeek/spicy share/zeek/base; do
+  if [ "$(deb_mode "$BUNDLE_PREFIX/$dir/")" = "drwxr-xr-x" ]; then
+    pass "package has a traversable $dir/ in the bundle"
   else
-    fail "release layout contains bundled Zeek debs under zeek/ubuntu-$release/" \
-      "no *.deb found in $src"
-  fi
-  if [ -f "$RELEASE_DIR/zeek/ubuntu-$release/SHA256SUMS" ]; then
-    pass "release layout contains SHA256SUMS under zeek/ubuntu-$release/"
-  else
-    fail "release layout contains SHA256SUMS under zeek/ubuntu-$release/" \
-      "no SHA256SUMS found in $src"
+    fail "package has a traversable $dir/ in the bundle" "mode '$(deb_mode "$BUNDLE_PREFIX/$dir/")'"
   fi
 done
+if awk '$6 ~ /^\.\/opt\// { found = 1 } END { exit !found }' <<<"$deb_listing"; then
+  fail "package installs nothing under /opt" "the listing has ./opt/ entries"
+else
+  pass "package installs nothing under /opt"
+fi
 
-# --- Phase 2: verify the vendored bytes --------------------------------------
-echo "=== Phase 2: verify the vendored bytes ==="
+relations=$(dpkg-deb -f "$SENSOR_DEB" Depends Pre-Depends Recommends Conflicts Breaks Replaces Provides)
+if grep -qi zeek <<<"$relations"; then
+  fail "package declares no relation to a Zeek package" "$relations"
+else
+  pass "package declares no relation to a Zeek package"
+fi
 
-for release in $BUNDLE_RELEASES; do
-  src="$BUNDLE_DIR/ubuntu-$release"
-  if [ -f "$src/SHA256SUMS" ]; then
-    if (cd "$src" && sha256sum -c SHA256SUMS); then
-      pass "vendored Zeek debs for $release match SHA256SUMS"
-    else
-      fail "vendored Zeek debs for $release match SHA256SUMS" \
-        "sha256sum -c failed in $src"
-    fi
-  else
-    fail "vendored Zeek debs for $release match SHA256SUMS" \
-      "$src/SHA256SUMS does not exist"
-  fi
-done
+# Tamper protection moved from install time to build time: stage-bundle.sh must refuse a
+# vendored package with one flipped byte and leave nothing behind.
+cp -r "$ZEEK_DEB_DIR" "$WORK_DIR/tampered"
+tampered_deb=$(ls "$WORK_DIR"/tampered/zeek-lts-core_*.deb)
+orig_byte=$(od -An -tx1 -j 4096 -N 1 "$tampered_deb" | tr -d ' ')
+if [ "$orig_byte" = "00" ]; then flip='\001'; else flip='\000'; fi
+# shellcheck disable=SC2059 # flip is a printf escape on purpose
+printf "$flip" | dd of="$tampered_deb" bs=1 seek=4096 count=1 conv=notrunc 2>/dev/null
+if bash "$REPO_ROOT/installer/linux/zeek/stage-bundle.sh" "$WORK_DIR/tampered" "$WORK_DIR/tampered-out" >/dev/null 2>&1; then
+  fail "stage-bundle.sh refuses a tampered Zeek package" "it exited 0"
+elif [ -e "$WORK_DIR/tampered-out" ]; then
+  fail "stage-bundle.sh refuses a tampered Zeek package" "it left $WORK_DIR/tampered-out behind"
+else
+  pass "stage-bundle.sh refuses a tampered Zeek package"
+fi
 
-# --- Phase 3: per-image install ----------------------------------------------
-# The --add-host blackhole turns "never reached OBS" into a positive assertion:
-# if the installer tries the OpenSUSE repo, the fetch fails outright. The
-# container stays on the default network so apt can still resolve libssl3,
-# libpcap0.8, libmaxminddb0, libzmq5 and libkrb5-3 from Ubuntu's own repos.
+# --- Shared container pieces ---------------------------------------------------
+# The --add-host blackhole means any attempt to reach the OpenSUSE repository
+# fails outright. The container stays on the default network so apt can still
+# resolve the shared libraries from the distribution's own repositories.
 run_install_container() {
   local image="$1"
+  shift
   docker run --rm -i \
     --add-host download.opensuse.org:127.0.0.1 \
     -e "ENIGMA_API_KEY=$TEST_API_KEY" \
     -e "ENIGMA_NETWORK_ID=$TEST_NETWORK_ID" \
     -e DEBIAN_FRONTEND=noninteractive \
-    -v "$RELEASE_DIR:/release" \
+    -v "$RELEASE_DIR:/release:ro" \
+    -v "$SYNTHETIC_PCAP:/testdata/synthetic.pcap:ro" \
+    "$@" \
     "$image" bash -s
 }
 
-INSTALL_SCRIPT=$(cat <<'CONTAINER'
-apt-get update >/dev/null
-cd /release
-bash install-enigma-sensor.sh
-echo "MARK installer_exit=$?"
-echo "MARK zeek_version=$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)"
-echo "MARK sensor_status=$(dpkg -s enigma-sensor 2>&1 | sed -n 's/^Status: //p')"
-echo "MARK zeek_lts_core_version=$(dpkg -s zeek-lts-core 2>&1 | sed -n 's/^Version: //p')"
-echo "MARK config_mode=$(stat -c %a /etc/enigma-sensor/config.json 2>&1)"
-if [ -e /etc/apt/sources.list.d/security:zeek.list ]; then
-  echo "MARK obs_list=present"
+# Snapshots of everything the installer must leave alone. Each prints one line:
+#   MARK <name>_<when>=<value>
+SNAPSHOT_FUNCS=$(cat <<'CONTAINER'
+# Hash of a tree's names, types, modes, owners, sizes, mtimes, link targets and contents.
+tree_sum() {
+  if [ ! -e "$1" ]; then echo absent; return; fi
+  (cd "$1" && {
+    find . -printf '%y %m %U %G %s %T@ %p -> %l\n' | LC_ALL=C sort
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+  } | sha256sum | cut -d' ' -f1)
+}
+snapshot() {
+  echo "MARK opt_zeek_$1=$(tree_sum /opt/zeek)"
+  echo "MARK apt_sources_$1=$({ tree_sum /etc/apt/sources.list.d; tree_sum /etc/apt/trusted.gpg.d; sha256sum /etc/apt/sources.list /usr/share/keyrings/security_zeek.gpg 2>&1; } | sha256sum | cut -d' ' -f1)"
+  holds=$(apt-mark showhold | LC_ALL=C sort | tr '\n' ' ')
+  echo "MARK holds_$1=${holds:-none}"
+  pkgs=$(dpkg-query -W -f='${Package}=${Version}=${db:Status-Abbrev};' 'zeek*' 2>/dev/null | tr -d ' ')
+  echo "MARK zeek_pkgs_$1=${pkgs:-none}"
+  manual=$(apt-mark showmanual | { grep '^zeek' || true; } | LC_ALL=C sort | tr '\n' ' ')
+  echo "MARK zeek_manual_$1=${manual:-none}"
+}
+CONTAINER
+)
+
+# Points the installed sensor at an ingest directory holding the synthetic capture, runs it
+# until the capture is processed, and reports which Zeek ran and what it wrote. Upload is
+# off. Whatever ZEEK* variables the calling script exported are inherited by the sensor.
+CAPTURE_CHECK=$(cat <<'CONTAINER'
+mkdir -p /tmp/ingest/incoming
+cp /testdata/synthetic.pcap /tmp/ingest/incoming/synthetic.pcap
+cat > /etc/enigma-sensor/config.json <<'JSON'
+{
+  "network_id": "ci-test-network",
+  "capture": { "enabled": false, "output_dir": "/tmp/ingest-out" },
+  "enigma_api": { "upload": false },
+  "pcap_ingest": {
+    "enabled": true,
+    "watch_dir": "/tmp/ingest",
+    "poll_interval_seconds": 1,
+    "file_stable_seconds": 1
+  }
+}
+JSON
+chmod 600 /etc/enigma-sensor/config.json
+(cd / && exec /usr/local/bin/enigma-sensor) > /tmp/sensor.out 2>&1 &
+sensor_pid=$!
+ingest=timeout
+for _ in $(seq 1 120); do
+  if [ -e /tmp/ingest/processed/synthetic.pcap ]; then ingest=processed; break; fi
+  if [ -e /tmp/ingest/failed/synthetic.pcap ]; then ingest=failed; break; fi
+  if ! kill -0 "$sensor_pid" 2>/dev/null; then ingest=exited; break; fi
+  sleep 1
+done
+kill "$sensor_pid" 2>/dev/null
+wait "$sensor_pid" 2>/dev/null
+sed 's/^/SENSOR /' /tmp/sensor.out
+echo "MARK ingest=$ingest"
+if grep -qF 'Running Zeek: /usr/local/lib/enigma-sensor/zeek/bin/zeek ' /tmp/sensor.out; then
+  echo "MARK zeek_run=bundled"
 else
-  echo "MARK obs_list=absent"
+  echo "MARK zeek_run=other"
 fi
-if [ -e /etc/apt/trusted.gpg.d/security_zeek.gpg ]; then
-  echo "MARK obs_gpg=present"
+if [ -s /tmp/ingest/processing/ja3_ja4.xlsx ]; then
+  echo "MARK ja3_ja4=nonempty"
 else
-  echo "MARK obs_gpg=absent"
+  echo "MARK ja3_ja4=empty"
 fi
 CONTAINER
 )
 
+# Checks the marks CAPTURE_CHECK prints. $1 is the output, $2 the check label prefix.
+check_capture() {
+  expect_mark "$1" ingest processed "$2: the sensor processed the synthetic capture"
+  expect_mark "$1" zeek_run bundled "$2: the sensor ran /usr/local/lib/enigma-sensor/zeek/bin/zeek"
+  expect_mark "$1" ja3_ja4 nonempty "$2: the bundled Zeek wrote ja3_ja4 records"
+}
+
+# Checks the installer's result and the bundled Zeek it installed.
+check_install() {
+  expect_mark "$1" installer_exit 0 "$2: installer exit status is 0"
+  expect_mark "$1" sensor_status "install ok installed" "$2: dpkg -s enigma-sensor is install ok installed"
+  expect_mark "$1" sensor_version "$SENSOR_VERSION" "$2: enigma-sensor $SENSOR_VERSION is installed"
+  expect_mark "$1" bundled_zeek "/usr/local/lib/enigma-sensor/zeek/bin/zeek version 8.0.10" \
+    "$2: the bundled zeek reports 8.0.10"
+  if grep -q '^Removing enigma-sensor' <<<"$1"; then
+    fail "$2: apt never removed the sensor" "the installer output shows 'Removing enigma-sensor'"
+  else
+    pass "$2: apt never removed the sensor"
+  fi
+}
+
+INSTALL_MARKS=$(cat <<'CONTAINER'
+echo "MARK installer_exit=$installer_exit"
+echo "MARK sensor_status=$(dpkg -s enigma-sensor 2>&1 | sed -n 's/^Status: //p')"
+echo "MARK sensor_version=$(dpkg -s enigma-sensor 2>&1 | sed -n 's/^Version: //p')"
+echo "MARK bundled_zeek=$(env -i /usr/local/lib/enigma-sensor/zeek/bin/zeek --version 2>&1 | head -n 1)"
+CONTAINER
+)
+
+# --- Phase 2: clean hosts --------------------------------------------------------
+CLEAN_SCRIPT="$SNAPSHOT_FUNCS"$(cat <<'CONTAINER'
+
+apt-get update >/dev/null
+snapshot before
+cd /release
+bash install-enigma-sensor.sh
+installer_exit=$?
+echo "MARK config_mode=$(stat -c %a /etc/enigma-sensor/config.json 2>&1)"
+CONTAINER
+)"
+$INSTALL_MARKS
+$CAPTURE_CHECK
+snapshot after"
+
 for image in ubuntu:22.04 ubuntu:24.04 debian:12 debian:13; do
-  echo "=== Phase 3: install on $image ==="
+  echo "=== Phase 2: clean install on $image ==="
   out=""
   status=0
-  out=$(run_install_container "$image" <<<"$INSTALL_SCRIPT" 2>&1) || status=$?
+  out=$(run_install_container "$image" <<<"$CLEAN_SCRIPT" 2>&1) || status=$?
   printf '%s\n' "$out"
   if [ "$status" -ne 0 ]; then
     fail "$image: container run completed" "docker run exited $status"
   fi
-
-  installer_exit=$(mark_value "$out" installer_exit)
-  if [ "$installer_exit" = "0" ]; then
-    pass "$image: installer exit status is 0"
+  check_install "$out" "$image"
+  expect_mark "$out" config_mode 600 "$image: /etc/enigma-sensor/config.json is mode 600"
+  expect_mark "$out" opt_zeek_after absent "$image: no /opt/zeek is created"
+  expect_mark "$out" zeek_pkgs_after none "$image: no Zeek package is installed"
+  expect_same "$out" apt_sources "$image: apt sources and keys are unchanged"
+  expect_same "$out" zeek_manual "$image: which Zeek packages are marked manual is unchanged"
+  if grep -q 'left in place, no longer used by the sensor' <<<"$out"; then
+    fail "$image: no /opt/zeek note on a host without /opt/zeek" "the note was printed"
   else
-    fail "$image: installer exit status is 0" "got '${installer_exit:-<no marker>}'"
+    pass "$image: no /opt/zeek note on a host without /opt/zeek"
   fi
+  check_capture "$out" "$image"
+done
 
-  zeek_version=$(mark_value "$out" zeek_version)
-  if printf '%s' "$zeek_version" | grep -q 'version 8\.0\.10$'; then
-    pass "$image: /opt/zeek/bin/zeek reports 8.0.10"
-  else
-    fail "$image: /opt/zeek/bin/zeek reports 8.0.10" "got '${zeek_version:-<no marker>}'"
+# --- Phase 3: newer held Zeek and poisoned search paths (22.04) ------------------
+# The host has a zeek-core 9.0.2 stub, held, whose /opt/zeek holds a zeek that reports
+# 9.0.2, a base/init-bare.zeek that does not parse, a plugin and a Spicy module that are
+# not ELF files, the OpenSUSE apt source and keys an earlier installer configured, and
+# ZEEK* variables in the environment pointing at all of it. Bundled Zeek built for
+# /opt/zeek would load each of these by default; any one of them stops it.
+echo "=== Phase 3: held zeek-core 9.0.2 and poisoned Zeek paths on ubuntu:22.04 ==="
+POISON_SCRIPT="$SNAPSHOT_FUNCS"$(cat <<'CONTAINER'
+
+set -e
+apt-get update >/dev/null
+p=/tmp/poison
+mkdir -p $p/DEBIAN $p/opt/zeek/bin $p/opt/zeek/share/zeek/base \
+  $p/opt/zeek/lib/zeek/plugins/Poison/lib $p/opt/zeek/lib/zeek/spicy
+printf 'Package: zeek-core\nVersion: 9.0.2-0\nArchitecture: amd64\nMaintainer: test\nDescription: stub of a newer system Zeek\n' > $p/DEBIAN/control
+printf '#!/bin/sh\necho "/opt/zeek/bin/zeek version 9.0.2"\n' > $p/opt/zeek/bin/zeek
+chmod 755 $p/opt/zeek/bin/zeek
+echo 'this is not a Zeek script {' > $p/opt/zeek/share/zeek/base/init-bare.zeek
+echo 'Poison::Garbage' > $p/opt/zeek/lib/zeek/plugins/Poison/__zeek_plugin__
+head -c 4096 /dev/urandom > $p/opt/zeek/lib/zeek/plugins/Poison/lib/Poison_Garbage.linux-x86_64.so
+head -c 4096 /dev/urandom > $p/opt/zeek/lib/zeek/spicy/poison.hlto
+dpkg-deb --build $p /tmp/zeek-core-poison.deb >/dev/null
+dpkg -i /tmp/zeek-core-poison.deb >/dev/null
+apt-mark hold zeek-core
+# Commented out so apt never fetches it; the installer must still leave the file alone.
+echo '# deb [signed-by=/usr/share/keyrings/security_zeek.gpg] https://download.opensuse.org/repositories/security:/zeek/xUbuntu_22.04/ /' \
+  > /etc/apt/sources.list.d/security:zeek.list
+cp /usr/share/keyrings/ubuntu-archive-keyring.gpg /usr/share/keyrings/security_zeek.gpg
+cp /usr/share/keyrings/ubuntu-archive-keyring.gpg /etc/apt/trusted.gpg.d/security_zeek.gpg
+export ZEEKPATH=/opt/zeek/share/zeek
+export ZEEK_PLUGIN_PATH=/opt/zeek/lib/zeek/plugins
+export ZEEK_SPICY_MODULE_PATH=/opt/zeek/lib/zeek/spicy
+export ZEEK_PLUGIN_ACTIVATE=Poison::Garbage
+set +e
+snapshot before
+echo "MARK system_zeek_before=$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)"
+cd /release
+bash install-enigma-sensor.sh </dev/null
+installer_exit=$?
+CONTAINER
+)"
+$INSTALL_MARKS
+$CAPTURE_CHECK
+snapshot after
+echo \"MARK system_zeek_after=\$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)\""
+out=""
+status=0
+out=$(run_install_container ubuntu:22.04 <<<"$POISON_SCRIPT" 2>&1) || status=$?
+printf '%s\n' "$out"
+if [ "$status" -ne 0 ]; then
+  fail "poisoned host: container run completed" "docker run exited $status"
+fi
+expect_mark "$out" holds_before "zeek-core " "poisoned host: zeek-core 9.0.2 is installed and held before the install"
+check_install "$out" "poisoned host"
+expect_same "$out" opt_zeek "poisoned host: /opt/zeek is byte-identical"
+expect_same "$out" holds "poisoned host: apt holds are unchanged"
+expect_same "$out" apt_sources "poisoned host: the OpenSUSE apt source and keys are unchanged"
+expect_same "$out" zeek_pkgs "poisoned host: installed Zeek packages are unchanged"
+expect_same "$out" zeek_manual "poisoned host: which Zeek packages are marked manual is unchanged"
+expect_mark "$out" system_zeek_after "/opt/zeek/bin/zeek version 9.0.2" "poisoned host: /opt/zeek/bin/zeek still reports 9.0.2"
+if grep -q 'left in place, no longer used by the sensor' <<<"$out"; then
+  pass "poisoned host: installer notes /opt/zeek was left in place"
+else
+  fail "poisoned host: installer notes /opt/zeek was left in place" "no note in the output"
+fi
+check_capture "$out" "poisoned host"
+
+# --- Phases 4 and 5: hosts an earlier release installed ---------------------------
+# Old Zeek packages come from git because OBS no longer serves them. A stub stands in for
+# the old sensor package; only its dependency matters.
+fetch_ref() {
+  if ! git -C "$REPO_ROOT" cat-file -e "$1^{commit}" 2>/dev/null; then
+    # CI checks out with depth 1.
+    git -C "$REPO_ROOT" fetch -q --depth 1 origin "$1"
   fi
+}
 
-  sensor_status=$(mark_value "$out" sensor_status)
-  if [ "$sensor_status" = "install ok installed" ]; then
-    pass "$image: dpkg -s enigma-sensor is install ok installed"
-  else
-    fail "$image: dpkg -s enigma-sensor is install ok installed" \
-      "got '${sensor_status:-<no marker>}'"
-  fi
+# Releases up to 1.9.3 installed Zeek 8.0.5 as zeek-core, zeekctl and zeek-client.
+OLD_ZEEK_REF=87f2f3c4f7e2d015526456f20218f3e84a8189e3
+OLD_ZEEK_DIR="$WORK_DIR/zeek-8.0.5"
+mkdir -p "$OLD_ZEEK_DIR"
+fetch_ref "$OLD_ZEEK_REF"
+for f in SHA256SUMS zeek-core_8.0.5-0_amd64.deb zeekctl_8.0.5-0_amd64.deb zeek-client_8.0.5-0_all.deb; do
+  git -C "$REPO_ROOT" show "$OLD_ZEEK_REF:installer/linux/zeek/$f" > "$OLD_ZEEK_DIR/$f"
+done
 
-  zeek_lts_core_version=$(mark_value "$out" zeek_lts_core_version)
-  if [ "$zeek_lts_core_version" = "8.0.10-0" ]; then
-    pass "$image: dpkg -s zeek-lts-core version is 8.0.10-0"
-  else
-    fail "$image: dpkg -s zeek-lts-core version is 8.0.10-0" \
-      "got '${zeek_lts_core_version:-<no marker>}'"
-  fi
+# Release 1.9.5 installed Zeek 8.0.10 as zeek-lts-core, zeekctl-lts and zeek-lts-client,
+# with a sensor package that depends on zeek-lts-core | zeek-core.
+LTS_ZEEK_REF=a084ecb10bcd97c8fe87a4566c1fb65f6de2e5f5
+LTS_ZEEK_DIR="$WORK_DIR/zeek-lts-8.0.10"
+mkdir -p "$LTS_ZEEK_DIR"
+fetch_ref "$LTS_ZEEK_REF"
+for f in SHA256SUMS zeek-lts-core_8.0.10-0_amd64.deb zeekctl-lts_8.0.10-0_amd64.deb zeek-lts-client_8.0.10-0_all.deb; do
+  git -C "$REPO_ROOT" show "$LTS_ZEEK_REF:installer/linux/zeek/ubuntu-24.04/$f" > "$LTS_ZEEK_DIR/$f"
+done
 
-  # apt names the local file it installs, which proves the bundle matched the host.
-  # Debian takes the 22.04 build (see install_zeek_bundled).
-  case "$image" in
-    ubuntu:*) release=${image#ubuntu:} ;;
-    *) release=22.04 ;;
-  esac
-  if printf '%s' "$out" | grep -q "zeek/ubuntu-$release/zeek-lts-core_"; then
-    pass "$image: installed Zeek from the zeek/ubuntu-$release/ bundle"
-  else
-    fail "$image: installed Zeek from the zeek/ubuntu-$release/ bundle" \
-      "no zeek/ubuntu-$release/zeek-lts-core_ path in the installer output"
-  fi
-
-  config_mode=$(mark_value "$out" config_mode)
-  if [ "$config_mode" = "600" ]; then
-    pass "$image: /etc/enigma-sensor/config.json is mode 600"
-  else
-    fail "$image: /etc/enigma-sensor/config.json is mode 600" "got '${config_mode:-<no marker>}'"
-  fi
-
-  obs_list=$(mark_value "$out" obs_list)
-  if [ "$obs_list" = "absent" ]; then
-    pass "$image: no OBS apt source at /etc/apt/sources.list.d/security:zeek.list"
-  else
-    fail "$image: no OBS apt source at /etc/apt/sources.list.d/security:zeek.list" \
-      "got '${obs_list:-<no marker>}'"
-  fi
-
-  obs_gpg=$(mark_value "$out" obs_gpg)
-  if [ "$obs_gpg" = "absent" ]; then
-    pass "$image: no OBS key at /etc/apt/trusted.gpg.d/security_zeek.gpg"
-  else
-    fail "$image: no OBS key at /etc/apt/trusted.gpg.d/security_zeek.gpg" \
-      "got '${obs_gpg:-<no marker>}'"
+for dir in "$OLD_ZEEK_DIR" "$LTS_ZEEK_DIR"; do
+  if ! (cd "$dir" && sha256sum -c --quiet SHA256SUMS); then
+    echo "ERROR: the old Zeek packages in $dir fail their SHA256SUMS"
+    exit 1
   fi
 done
 
-# --- Phase 4: cwd independence (22.04 only) ----------------------------------
-# Fails if the installer resolves the bundle relative to the caller's cwd
+# Builds the host an earlier release left, from the old Zeek packages in /old and a stub
+# sensor package. $1 is the stub's version, $2 its Depends, and $3 the release shape:
+#   lts     1.9.5: the zeek-lts packages, installed directly.
+#   obs     1.9.3 (7514c7c): "apt install zeek=8.0.5-0" from the OpenSUSE repository, so a
+#           manual zeek metapackage (a stub here, OBS no longer serves it) with zeek-core,
+#           zeekctl and zeek-client as automatic dependencies, and that repository's source
+#           line and trusted.gpg.d key left behind. OBS is blackholed for the run.
+#   broken  as obs, plus a source with no Release file, so apt-get update exits nonzero.
+# Two conffiles are then edited.
+old_host_setup() {
+  cat <<CONTAINER
+set -e
+apt-get update >/dev/null
+mkdir -p /tmp/stub/DEBIAN
+printf 'Package: enigma-sensor\nVersion: $1\nArchitecture: all\nMaintainer: test\nDepends: $2\nDescription: stub\n' > /tmp/stub/DEBIAN/control
+dpkg-deb --build /tmp/stub /tmp/enigma-sensor-old.deb >/dev/null
+old_debs="/old/*.deb"
+if [ "$3" != lts ]; then
+  mkdir -p /tmp/zeek-meta/DEBIAN
+  printf 'Package: zeek\nVersion: 8.0.5-0\nArchitecture: all\nMaintainer: test\nDepends: zeek-core (= 8.0.5-0), zeekctl (= 8.0.5-0), zeek-client (= 8.0.5-0)\nDescription: stub of the OpenSUSE zeek metapackage\n' > /tmp/zeek-meta/DEBIAN/control
+  dpkg-deb --build /tmp/zeek-meta /tmp/zeek-meta.deb >/dev/null
+  old_debs="\$old_debs /tmp/zeek-meta.deb"
+fi
+apt-get install -y --no-install-recommends \$old_debs /tmp/enigma-sensor-old.deb >/dev/null
+if [ "$3" != lts ]; then
+  apt-mark auto zeek-core zeekctl zeek-client >/dev/null
+  . /etc/os-release
+  echo "deb http://download.opensuse.org/repositories/security:/zeek/xUbuntu_\${VERSION_ID}/ /" > /etc/apt/sources.list.d/security:zeek.list
+  cp /usr/share/keyrings/ubuntu-archive-keyring.gpg /etc/apt/trusted.gpg.d/security_zeek.gpg
+fi
+if [ "$3" = broken ]; then
+  mkdir -p /srv/broken-repo
+  echo "deb file:/srv/broken-repo/ /" > /etc/apt/sources.list.d/broken.list
+fi
+echo "# enigma-upgrade-test" >> /opt/zeek/etc/node.cfg
+echo "# enigma-upgrade-test" >> /opt/zeek/share/zeek/site/local.zeek
+set +e
+CONTAINER
+}
+
+UPGRADE_BODY="$SNAPSHOT_FUNCS"$(cat <<'CONTAINER'
+
+echo "MARK before_sensor=$(dpkg -s enigma-sensor | sed -n 's/^Version: //p')"
+echo "MARK system_zeek_before=$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)"
+snapshot before
+cd /release
+bash install-enigma-sensor.sh </dev/null
+installer_exit=$?
+CONTAINER
+)"
+$INSTALL_MARKS
+$CAPTURE_CHECK
+snapshot after
+echo \"MARK system_zeek_after=\$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)\""
+
+# run_upgrade <image> <old zeek dir> <stub version> <stub depends> <shape> <label>
+#             <system zeek line> <expected zeek packages...>
+# Each expected package is a "<name>=<version>" that must still be fully installed.
+run_upgrade() {
+  local image=$1 old_dir=$2 stub_version=$3 stub_depends=$4 shape=$5 label=$6 system_zeek=$7
+  shift 7
+  local script out status=0 pkgs_after pkg
+  script="$(old_host_setup "$stub_version" "$stub_depends" "$shape")
+$UPGRADE_BODY"
+  echo "=== $label on $image ==="
+  out=$(run_install_container "$image" -v "$old_dir:/old:ro" <<<"$script" 2>&1) || status=$?
+  printf '%s\n' "$out"
+  if [ "$status" -ne 0 ]; then
+    fail "$label $image: container run completed" "docker run exited $status"
+  fi
+  expect_mark "$out" before_sensor "$stub_version" "$label $image: the earlier release's sensor package is installed"
+  expect_mark "$out" system_zeek_before "$system_zeek" "$label $image: the earlier release's Zeek is installed"
+  check_install "$out" "$label $image"
+  expect_same "$out" opt_zeek "$label $image: /opt/zeek, including the edited conffiles, is byte-identical"
+  expect_same "$out" zeek_pkgs "$label $image: the old Zeek packages are left installed and unchanged"
+  expect_same "$out" zeek_manual "$label $image: which Zeek packages are marked manual is unchanged"
+  expect_same "$out" holds "$label $image: apt holds are unchanged"
+  expect_same "$out" apt_sources "$label $image: apt sources and keys are unchanged"
+  expect_mark "$out" system_zeek_after "$system_zeek" "$label $image: /opt/zeek/bin/zeek is unchanged"
+  pkgs_after=$(mark_value "$out" zeek_pkgs_after)
+  for pkg in "$@"; do
+    if grep -qF ";$pkg=ii;" <<<";$pkgs_after"; then
+      pass "$label $image: $pkg is still installed"
+    else
+      fail "$label $image: $pkg is still installed" "zeek_pkgs_after: '${pkgs_after:-<no marker>}'"
+    fi
+  done
+  if grep -q 'left in place, no longer used by the sensor' <<<"$out"; then
+    pass "$label $image: installer notes /opt/zeek was left in place"
+  else
+    fail "$label $image: installer notes /opt/zeek was left in place" "no note in the output"
+  fi
+  if [ "$shape" = broken ]; then
+    if grep -q '^WARNING: apt-get update failed' <<<"$out"; then
+      pass "$label $image: installer warns that apt-get update failed and continues"
+    else
+      fail "$label $image: installer warns that apt-get update failed and continues" \
+        "no 'WARNING: apt-get update failed' line; apt may not have treated the source as an error"
+    fi
+  fi
+  check_capture "$out" "$label $image"
+}
+
+OBS_ZEEK_PKGS=(zeek=8.0.5-0 zeek-core=8.0.5-0 zeekctl=8.0.5-0 zeek-client=8.0.5-0)
+for image in ubuntu:22.04 ubuntu:24.04; do
+  run_upgrade "$image" "$OLD_ZEEK_DIR" 1.9.3 "zeek, tcpdump" obs "upgrade from 1.9.3" \
+    "/opt/zeek/bin/zeek version 8.0.5" "${OBS_ZEEK_PKGS[@]}"
+done
+run_upgrade ubuntu:22.04 "$OLD_ZEEK_DIR" 1.9.3 "zeek, tcpdump" broken "upgrade from 1.9.3, broken apt source," \
+  "/opt/zeek/bin/zeek version 8.0.5" "${OBS_ZEEK_PKGS[@]}"
+run_upgrade ubuntu:24.04 "$LTS_ZEEK_DIR" 1.9.5 "zeek-lts-core | zeek-core, tcpdump" lts "upgrade from 1.9.5" \
+  "/opt/zeek/bin/zeek version 8.0.10" \
+  zeek-lts-core=8.0.10-0 zeekctl-lts=8.0.10-0 zeek-lts-client=8.0.10-0
+
+# --- Phase 6: cwd independence (22.04 only) ----------------------------------------
+# Fails if the installer resolves the sensor package relative to the caller's cwd
 # instead of the script's own directory.
-echo "=== Phase 4: cwd independence on ubuntu:22.04 ==="
+echo "=== Phase 6: cwd independence on ubuntu:22.04 ==="
 CWD_SCRIPT=$(cat <<'CONTAINER'
 apt-get update >/dev/null
 cd /
 bash /release/install-enigma-sensor.sh
-echo "MARK installer_exit=$?"
-echo "MARK zeek_version=$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)"
+installer_exit=$?
 CONTAINER
-)
+)"
+$INSTALL_MARKS"
 out=""
 status=0
 out=$(run_install_container ubuntu:22.04 <<<"$CWD_SCRIPT" 2>&1) || status=$?
@@ -262,348 +554,26 @@ printf '%s\n' "$out"
 if [ "$status" -ne 0 ]; then
   fail "cwd independence: container run completed" "docker run exited $status"
 fi
+check_install "$out" "cwd independence"
 
-installer_exit=$(mark_value "$out" installer_exit)
-if [ "$installer_exit" = "0" ]; then
-  pass "cwd independence: installer exit status is 0 when run from /"
-else
-  fail "cwd independence: installer exit status is 0 when run from /" \
-    "got '${installer_exit:-<no marker>}'"
-fi
-
-zeek_version=$(mark_value "$out" zeek_version)
-if printf '%s' "$zeek_version" | grep -q 'version 8\.0\.'; then
-  pass "cwd independence: /opt/zeek/bin/zeek reports 8.0.x"
-else
-  fail "cwd independence: /opt/zeek/bin/zeek reports 8.0.x" \
-    "got '${zeek_version:-<no marker>}'"
-fi
-
-# --- Phase 5: regression test for the reported bug (22.04 only) --------------
-# With the bundle removed and OBS blackholed, Zeek cannot be installed at all.
-# The installer must still reach the sensor package install step instead of
-# aborting at the Zeek step, and it must then fail honestly: nonzero exit, no
-# claim of success while the sensor package is absent. This is also the only
-# phase in which install_zeek_obs actually runs, so it is where the failed key
-# fetch is proven to leave no apt trust behind.
-echo "=== Phase 5: Zeek step is best effort on ubuntu:22.04 ==="
-NO_BUNDLE_SCRIPT=$(cat <<'CONTAINER'
-apt-get update >/dev/null
-cp -a /release /tmp/release
-rm -rf /tmp/release/zeek
-cd /tmp/release
-bash install-enigma-sensor.sh
-echo "MARK installer_exit=$?"
-echo "MARK sensor_status=$(dpkg -s enigma-sensor 2>&1 | sed -n 's/^Status: //p')"
-if [ -e /etc/apt/sources.list.d/security:zeek.list ]; then
-  echo "MARK obs_list=present"
-else
-  echo "MARK obs_list=absent"
-fi
-if [ -e /etc/apt/trusted.gpg.d/security_zeek.gpg ]; then
-  echo "MARK obs_gpg=present"
-else
-  echo "MARK obs_gpg=absent"
-fi
-if [ -e /usr/share/keyrings/security_zeek.gpg ]; then
-  echo "MARK obs_keyring=present"
-else
-  echo "MARK obs_keyring=absent"
-fi
-CONTAINER
-)
-out=""
-status=0
-out=$(run_install_container ubuntu:22.04 <<<"$NO_BUNDLE_SCRIPT" 2>&1) || status=$?
-printf '%s\n' "$out"
-if [ "$status" -ne 0 ]; then
-  fail "best effort: container run completed" "docker run exited $status"
-fi
-
-if printf '%s' "$out" | grep -q 'Continuing to the sensor package install'; then
-  pass "best effort: installer warns and continues past a failed Zeek install"
-else
-  fail "best effort: installer warns and continues past a failed Zeek install" \
-    "expected the 'Continuing to the sensor package install' warning in the output"
-fi
-
-if printf '%s' "$out" | grep -Eq 'Selecting previously unselected package enigma-sensor|Unpacking enigma-sensor|dpkg: dependency problems|apt-get install -f'; then
-  pass "best effort: installer reaches the sensor package install step"
-else
-  fail "best effort: installer reaches the sensor package install step" \
-    "no dpkg or apt-get -f evidence for the sensor deb in the output"
-fi
-
-installer_exit=$(mark_value "$out" installer_exit)
-if [ -n "$installer_exit" ] && [ "$installer_exit" != "0" ]; then
-  pass "best effort: installer exits nonzero when Zeek is unavailable"
-else
-  fail "best effort: installer exits nonzero when Zeek is unavailable" \
-    "got '${installer_exit:-<no marker>}'"
-fi
-
-sensor_status=$(mark_value "$out" sensor_status)
-if [ "$sensor_status" != "install ok installed" ]; then
-  pass "best effort: installer does not claim success with the sensor package absent"
-else
-  fail "best effort: installer does not claim success with the sensor package absent" \
-    "sensor reports 'install ok installed' after a run that could not install Zeek"
-fi
-
-# The OBS fallback is the path that actually runs here, so these three prove a
-# failed key fetch leaves no dangling apt trust behind.
-obs_list=$(mark_value "$out" obs_list)
-if [ "$obs_list" = "absent" ]; then
-  pass "best effort: failed OBS fallback leaves no apt source at /etc/apt/sources.list.d/security:zeek.list"
-else
-  fail "best effort: failed OBS fallback leaves no apt source at /etc/apt/sources.list.d/security:zeek.list" \
-    "got '${obs_list:-<no marker>}'"
-fi
-
-obs_gpg=$(mark_value "$out" obs_gpg)
-if [ "$obs_gpg" = "absent" ]; then
-  pass "best effort: failed OBS fallback leaves no key at /etc/apt/trusted.gpg.d/security_zeek.gpg"
-else
-  fail "best effort: failed OBS fallback leaves no key at /etc/apt/trusted.gpg.d/security_zeek.gpg" \
-    "got '${obs_gpg:-<no marker>}'"
-fi
-
-obs_keyring=$(mark_value "$out" obs_keyring)
-if [ "$obs_keyring" = "absent" ]; then
-  pass "best effort: failed OBS fallback leaves no keyring at /usr/share/keyrings/security_zeek.gpg"
-else
-  fail "best effort: failed OBS fallback leaves no keyring at /usr/share/keyrings/security_zeek.gpg" \
-    "got '${obs_keyring:-<no marker>}'"
-fi
-
-# --- Phase 5b: a tampered bundle is refused (22.04 only) ----------------------
-# One flipped byte in a bundled deb must fail the manifest check, so the
-# installer never hands that file to apt. OBS is blackholed, so Zeek ends up
-# not installed at all.
-echo "=== Phase 5b: tampered bundle on ubuntu:22.04 ==="
-TAMPER_SCRIPT=$(cat <<'CONTAINER'
-apt-get update >/dev/null
-cp -a /release /tmp/release
-deb=$(ls /tmp/release/zeek/ubuntu-22.04/zeek-lts-core_*.deb)
-printf '\x00' | dd of="$deb" bs=1 seek=4096 count=1 conv=notrunc 2>/dev/null
-cd /tmp/release
-bash install-enigma-sensor.sh
-echo "MARK zeek_lts_core_status=$(dpkg -s zeek-lts-core 2>&1 | sed -n 's/^Status: //p')"
-CONTAINER
-)
-out=""
-status=0
-out=$(run_install_container ubuntu:22.04 <<<"$TAMPER_SCRIPT" 2>&1) || status=$?
-printf '%s\n' "$out"
-if printf '%s' "$out" | grep -q 'fail checksum verification'; then
-  pass "tampered bundle: installer reports the checksum failure"
-else
-  fail "tampered bundle: installer reports the checksum failure" \
-    "expected 'fail checksum verification' in the output"
-fi
-if [ "$(mark_value "$out" zeek_lts_core_status)" != "install ok installed" ]; then
-  pass "tampered bundle: the tampered Zeek package is not installed"
-else
-  fail "tampered bundle: the tampered Zeek package is not installed" "zeek-lts-core is installed"
-fi
-
-# --- Phase 6: upgrade from a pre-8.0.10 release (both images) ----------------
-# Releases up to 1.9.3 installed Zeek 8.0.5 as zeek-core, zeekctl and zeek-client,
-# and a sensor package that depends on zeek-core. The zeek-lts packages conflict
-# with zeek-core and zeekctl, ship zeek-client's files, and take over the same
-# conffiles, so this upgrades a host that has those exact 8.0.5 packages (taken
-# from git: OBS no longer serves them) with edited conffiles. A stub stands in
-# for the old sensor package; only its dependency matters.
-OLD_ZEEK_REF=87f2f3c4f7e2d015526456f20218f3e84a8189e3
-OLD_ZEEK_DEBS="zeek-core_8.0.5-0_amd64.deb zeekctl_8.0.5-0_amd64.deb zeek-client_8.0.5-0_all.deb"
-if ! git -C "$REPO_ROOT" cat-file -e "$OLD_ZEEK_REF^{commit}" 2>/dev/null; then
-  # CI checks out with depth 1.
-  git -C "$REPO_ROOT" fetch -q --depth 1 origin "$OLD_ZEEK_REF"
-fi
-OLD_ZEEK_DIR=$(mktemp -d)
-for deb in $OLD_ZEEK_DEBS; do
-  git -C "$REPO_ROOT" show "$OLD_ZEEK_REF:installer/linux/zeek/$deb" > "$OLD_ZEEK_DIR/$deb"
-done
-git -C "$REPO_ROOT" show "$OLD_ZEEK_REF:installer/linux/zeek/SHA256SUMS" > "$OLD_ZEEK_DIR/SHA256SUMS"
-if ! (cd "$OLD_ZEEK_DIR" && sha256sum -c --quiet SHA256SUMS); then
-  echo "ERROR: the Zeek 8.0.5 packages from $OLD_ZEEK_REF fail their SHA256SUMS"
-  exit 1
-fi
-
-run_upgrade_container() {
-  local image="$1"
-  docker run --rm -i \
-    --add-host download.opensuse.org:127.0.0.1 \
-    -e "ENIGMA_API_KEY=$TEST_API_KEY" \
-    -e "ENIGMA_NETWORK_ID=$TEST_NETWORK_ID" \
-    -e DEBIAN_FRONTEND=noninteractive \
-    -v "$RELEASE_DIR:/release" \
-    -v "$OLD_ZEEK_DIR:/old:ro" \
-    "$image" bash -s
-}
-
-# Installs the earlier release's packages, then edits two conffiles. Shared by
-# the upgrade and failed-upgrade runs below.
-OLD_HOST_SETUP=$(cat <<'CONTAINER'
-set -e
-apt-get update >/dev/null
-mkdir -p /tmp/stub/DEBIAN
-printf 'Package: enigma-sensor\nVersion: 0.0.1\nArchitecture: all\nMaintainer: test\nDepends: zeek-core, tcpdump\nDescription: stub\n' > /tmp/stub/DEBIAN/control
-dpkg-deb --build /tmp/stub /tmp/enigma-sensor-old.deb >/dev/null
-apt-get install -y --no-install-recommends /old/*.deb /tmp/enigma-sensor-old.deb >/dev/null
-echo "# enigma-upgrade-test" >> /opt/zeek/etc/node.cfg
-echo "# enigma-upgrade-test" >> /opt/zeek/share/zeek/site/local.zeek
-echo "MARK before_sensor=$(dpkg -s enigma-sensor | sed -n 's/^Version: //p')"
-echo "MARK before_zeek=$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)"
-set +e
-CONTAINER
-)
-
-UPGRADE_SCRIPT="$OLD_HOST_SETUP"$(cat <<'CONTAINER'
-
+# --- Phase 7: Ubuntu 20.04 is refused before apt runs ------------------------------
+echo "=== Phase 7: Ubuntu 20.04 is refused ==="
+OLD_UBUNTU_SCRIPT=$(cat <<'CONTAINER'
 cd /release
 bash install-enigma-sensor.sh </dev/null
 echo "MARK installer_exit=$?"
-echo "MARK sensor_status=$(dpkg -s enigma-sensor 2>&1 | sed -n 's/^Status: //p')"
-echo "MARK sensor_version=$(dpkg -s enigma-sensor 2>&1 | sed -n 's/^Version: //p')"
-echo "MARK zeek_core_status=$(dpkg -s zeek-core 2>&1 | sed -n 's/^Status: //p')"
-echo "MARK zeek_client_status=$(dpkg -s zeek-client 2>&1 | sed -n 's/^Status: //p')"
-echo "MARK zeek_client_owner=$(dpkg -S /opt/zeek/bin/zeek-client 2>&1 | cut -d: -f1)"
-echo "MARK zeek_version=$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)"
-grep -q enigma-upgrade-test /opt/zeek/etc/node.cfg && echo "MARK node_cfg=kept" || echo "MARK node_cfg=lost"
-grep -q enigma-upgrade-test /opt/zeek/share/zeek/site/local.zeek && echo "MARK local_zeek=kept" || echo "MARK local_zeek=lost"
-CONTAINER
-)
-
-for image in ubuntu:22.04 ubuntu:24.04; do
-  echo "=== Phase 6: upgrade from Zeek 8.0.5 on $image ==="
-  out=""
-  status=0
-  out=$(run_upgrade_container "$image" <<<"$UPGRADE_SCRIPT" 2>&1) || status=$?
-  printf '%s\n' "$out"
-  if [ "$status" -ne 0 ]; then
-    fail "upgrade $image: container run completed" "docker run exited $status"
-  fi
-
-  if [ "$(mark_value "$out" before_sensor)" = "0.0.1" ] \
-    && printf '%s' "$(mark_value "$out" before_zeek)" | grep -q 'version 8\.0\.5$'; then
-    pass "upgrade $image: earlier release installed (Zeek 8.0.5, old sensor package)"
-  else
-    fail "upgrade $image: earlier release installed (Zeek 8.0.5, old sensor package)" \
-      "the 8.0.5 packages or the stub sensor did not install"
-  fi
-
-  installer_exit=$(mark_value "$out" installer_exit)
-  if [ "$installer_exit" = "0" ]; then
-    pass "upgrade $image: installer exit status is 0"
-  else
-    fail "upgrade $image: installer exit status is 0" "got '${installer_exit:-<no marker>}'"
-  fi
-
-  sensor_status=$(mark_value "$out" sensor_status)
-  sensor_version=$(mark_value "$out" sensor_version)
-  if [ "$sensor_status" = "install ok installed" ] && [ "$sensor_version" = "$SENSOR_VERSION" ]; then
-    pass "upgrade $image: enigma-sensor $SENSOR_VERSION is installed"
-  else
-    fail "upgrade $image: enigma-sensor $SENSOR_VERSION is installed" \
-      "got status '${sensor_status:-<none>}', version '${sensor_version:-<none>}'"
-  fi
-
-  if printf '%s' "$out" | grep -q '^Removing enigma-sensor'; then
-    fail "upgrade $image: apt never removed the sensor" "the installer output shows 'Removing enigma-sensor'"
-  else
-    pass "upgrade $image: apt never removed the sensor"
-  fi
-
-  if [ "$(printf '%s' "$out" | grep -c '^Setting up enigma-sensor')" = "1" ]; then
-    pass "upgrade $image: the sensor package is installed once"
-  else
-    fail "upgrade $image: the sensor package is installed once" \
-      "expected exactly one 'Setting up enigma-sensor' line"
-  fi
-
-  if [ "$(mark_value "$out" zeek_core_status)" != "install ok installed" ]; then
-    pass "upgrade $image: zeek-core is no longer installed"
-  else
-    fail "upgrade $image: zeek-core is no longer installed" "zeek-core is still installed"
-  fi
-
-  # zeek-lts-client ships zeek-client's files without declaring a conflict; apt
-  # must remove zeek-client (it depends on the removed zeek-core) before unpacking.
-  if [ "$(mark_value "$out" zeek_client_status)" != "install ok installed" ] \
-    && [ "$(mark_value "$out" zeek_client_owner)" = "zeek-lts-client" ]; then
-    pass "upgrade $image: zeek-client handed /opt/zeek/bin/zeek-client to zeek-lts-client"
-  else
-    fail "upgrade $image: zeek-client handed /opt/zeek/bin/zeek-client to zeek-lts-client" \
-      "zeek-client status '$(mark_value "$out" zeek_client_status)', owner '$(mark_value "$out" zeek_client_owner)'"
-  fi
-
-  if printf '%s' "$out" | grep -q 'trying to overwrite'; then
-    fail "upgrade $image: no file-overwrite conflict" "dpkg reported 'trying to overwrite'"
-  else
-    pass "upgrade $image: no file-overwrite conflict"
-  fi
-
-  zeek_version=$(mark_value "$out" zeek_version)
-  if printf '%s' "$zeek_version" | grep -q 'version 8\.0\.10$'; then
-    pass "upgrade $image: /opt/zeek/bin/zeek reports 8.0.10"
-  else
-    fail "upgrade $image: /opt/zeek/bin/zeek reports 8.0.10" "got '${zeek_version:-<no marker>}'"
-  fi
-
-  if [ "$(mark_value "$out" node_cfg)" = "kept" ] && [ "$(mark_value "$out" local_zeek)" = "kept" ]; then
-    pass "upgrade $image: edited conffiles kept without a prompt"
-  else
-    fail "upgrade $image: edited conffiles kept without a prompt" \
-      "node.cfg '$(mark_value "$out" node_cfg)', local.zeek '$(mark_value "$out" local_zeek)'"
-  fi
-
-  if printf '%s' "$out" | grep -q 'older than 8.0.10-0'; then
-    fail "upgrade $image: no outdated-Zeek warning" "the installer warned that Zeek is outdated"
-  else
-    pass "upgrade $image: no outdated-Zeek warning"
-  fi
-done
-
-# --- Phase 7: a failed Zeek upgrade is loud (22.04 only) ---------------------
-# With the bundle gone and OBS blackholed, Zeek cannot be upgraded. The new
-# sensor still installs against the old zeek-core (so the host keeps a working
-# sensor), the installer says plainly that Zeek is outdated, and it exits 3.
-echo "=== Phase 7: failed Zeek upgrade on ubuntu:22.04 ==="
-FAILED_UPGRADE_SCRIPT="$OLD_HOST_SETUP"$(cat <<'CONTAINER'
-
-cp -a /release /tmp/release
-rm -rf /tmp/release/zeek
-cd /tmp/release
-bash install-enigma-sensor.sh </dev/null
-echo "MARK installer_exit=$?"
-echo "MARK sensor_version=$(dpkg -s enigma-sensor 2>&1 | sed -n 's/^Version: //p')"
-echo "MARK zeek_version=$(/opt/zeek/bin/zeek --version 2>&1 | head -n 1)"
+if dpkg -s enigma-sensor >/dev/null 2>&1; then echo "MARK sensor=installed"; else echo "MARK sensor=absent"; fi
 CONTAINER
 )
 out=""
-status=0
-out=$(run_upgrade_container ubuntu:22.04 <<<"$FAILED_UPGRADE_SCRIPT" 2>&1) || status=$?
+out=$(run_install_container ubuntu:20.04 <<<"$OLD_UBUNTU_SCRIPT" 2>&1) || true
 printf '%s\n' "$out"
-if [ "$(mark_value "$out" sensor_version)" = "$SENSOR_VERSION" ] \
-  && printf '%s' "$(mark_value "$out" zeek_version)" | grep -q 'version 8\.0\.5$'; then
-  pass "failed upgrade: new sensor installed, Zeek left at 8.0.5"
+if [ "$(mark_value "$out" installer_exit)" = "1" ] && [ "$(mark_value "$out" sensor)" = "absent" ] \
+  && grep -q 'Ubuntu 20.04 is not supported' <<<"$out"; then
+  pass "ubuntu 20.04: installer refuses the host and installs nothing"
 else
-  fail "failed upgrade: new sensor installed, Zeek left at 8.0.5" \
-    "sensor '$(mark_value "$out" sensor_version)', zeek '$(mark_value "$out" zeek_version)'"
-fi
-if printf '%s' "$out" | grep -q 'Zeek 8.0.5-0 is installed, older than 8.0.10-0'; then
-  pass "failed upgrade: installer warns that Zeek is outdated"
-else
-  fail "failed upgrade: installer warns that Zeek is outdated" \
-    "expected the outdated-Zeek warning in the output"
-fi
-# Exit 3 is the contract: the sensor stays, but the run is not a clean install.
-installer_exit=$(mark_value "$out" installer_exit)
-if [ "$installer_exit" = "3" ]; then
-  pass "failed upgrade: installer exits 3"
-else
-  fail "failed upgrade: installer exits 3" "got '${installer_exit:-<no marker>}'"
+  fail "ubuntu 20.04: installer refuses the host and installs nothing" \
+    "exit '$(mark_value "$out" installer_exit)', sensor '$(mark_value "$out" sensor)'"
 fi
 
 # --- Phase 8: config values are JSON-escaped (22.04 only) ----------------------
@@ -627,7 +597,7 @@ out=$(docker run --rm -i \
   -e "ENIGMA_API_KEY=$ESCAPE_KEY" \
   -e "ENIGMA_NETWORK_ID=$TEST_NETWORK_ID" \
   -e DEBIAN_FRONTEND=noninteractive \
-  -v "$RELEASE_DIR:/release" \
+  -v "$RELEASE_DIR:/release:ro" \
   ubuntu:22.04 bash -s <<<"$ESCAPE_SCRIPT" 2>&1) || status=$?
 if [ "$status" -ne 0 ]; then
   printf '%s\n' "$out"
@@ -661,10 +631,10 @@ out=$(docker run --rm -i \
   -e "ENIGMA_API_KEY=$(printf 'ci-key\twith-tab')" \
   -e "ENIGMA_NETWORK_ID=$TEST_NETWORK_ID" \
   -e DEBIAN_FRONTEND=noninteractive \
-  -v "$RELEASE_DIR:/release" \
+  -v "$RELEASE_DIR:/release:ro" \
   ubuntu:22.04 bash -s <<<"$CNTRL_SCRIPT" 2>&1) || true
 if [ "$(mark_value "$out" installer_exit)" != "0" ] && [ "$(mark_value "$out" config)" = "absent" ] \
-  && printf '%s' "$out" | grep -q 'contains control characters'; then
+  && grep -q 'contains control characters' <<<"$out"; then
   pass "escaping: a key with a control character is refused and no config is written"
 else
   printf '%s\n' "$out"
@@ -724,12 +694,12 @@ START_RE="(^| )start $UNIT_RE"
 RESTART_RE="(^| )restart $UNIT_RE"
 RESET_RE="(^| )reset-failed $UNIT_RE"
 
-# Case 1: dpkg -i alone, no config. Zeek comes from the bundle first so the
-# sensor package's dependencies are already met.
+# Case 1: dpkg -i alone, no config. The package's dependencies (Ubuntu 24.04 names)
+# are installed first so dpkg can configure it.
 echo "=== Phase 9: dpkg -i with no config on ubuntu:24.04 (faked systemd) ==="
 DPKG_ONLY_SCRIPT="$FAKE_SYSTEMD_SETUP"$(cat <<'CONTAINER'
 
-apt-get install -y --no-install-recommends /release/zeek/ubuntu-24.04/*.deb tcpdump >/dev/null
+apt-get install -y --no-install-recommends tcpdump libpcap0.8t64 libssl3t64 libmaxminddb0 libzmq5 libkrb5-3 >/dev/null
 if [ -e /etc/enigma-sensor/config.json ]; then echo "MARK config=present"; else echo "MARK config=absent"; fi
 dpkg -i /release/*.deb
 echo "MARK dpkg_exit=$?"
@@ -750,12 +720,12 @@ else
   fail "dpkg only: the sensor package installs with no config present" \
     "config '$(mark_value "$out" config)', dpkg exit '$(mark_value "$out" dpkg_exit)'"
 fi
-if printf '%s\n' "$calls" | grep -Eq "$ENABLE_RE"; then
+if grep -Eq "$ENABLE_RE" <<<"$calls"; then
   pass "dpkg only: postinst enables the service"
 else
   fail "dpkg only: postinst enables the service" "no 'enable enigma-sensor' call logged"
 fi
-if printf '%s\n' "$calls" | grep -Eq "$START_RE"; then
+if grep -Eq "$START_RE" <<<"$calls"; then
   fail "dpkg only: postinst does not start the service without a config" \
     "a 'start enigma-sensor' call was logged"
 else
@@ -808,7 +778,7 @@ fi
 
 # The success line must come from the first run, before any re-run output.
 fresh_out=$(printf '%s\n' "$out" | sed '/^MARK installer_exit=/q')
-if printf '%s\n' "$fresh_out" | grep -qF 'Enigma Sensor installed and configured.'; then
+if grep -qF 'Enigma Sensor installed and configured.' <<<"$fresh_out"; then
   pass "service healthy: installer prints the success line"
 else
   fail "service healthy: installer prints the success line" \
@@ -816,7 +786,7 @@ else
 fi
 
 calls=$(systemctl_calls "$out" SYSTEMCTL_FRESH)
-reset_line=$(printf '%s\n' "$calls" | grep -nE "$RESET_RE" | head -n 1 | cut -d: -f1)
+reset_line=$(grep -m 1 -nE "$RESET_RE" <<<"$calls" | cut -d: -f1)
 restart_line=$(printf '%s\n' "$calls" | grep -nE "$RESTART_RE" | tail -n 1 | cut -d: -f1)
 if [ -n "$reset_line" ] && [ -n "$restart_line" ] && [ "$reset_line" -lt "$restart_line" ]; then
   pass "service healthy: installer runs reset-failed before restart"
@@ -828,10 +798,10 @@ fi
 # On a fresh host the package installs before the installer writes the config,
 # so postinst must not start the service (that start is what crash-looped).
 # The enable check proves postinst reached the stub, so the start check is not vacuous.
-if ! printf '%s\n' "$calls" | grep -Eq "$ENABLE_RE"; then
+if ! grep -Eq "$ENABLE_RE" <<<"$calls"; then
   fail "service healthy: postinst does not start the service on a fresh host" \
     "no 'enable enigma-sensor' call logged, so postinst never reached the stub"
-elif printf '%s\n' "$calls" | grep -Eq "$START_RE"; then
+elif grep -Eq "$START_RE" <<<"$calls"; then
   fail "service healthy: postinst does not start the service on a fresh host" \
     "a 'start enigma-sensor' call was logged"
 else
@@ -853,7 +823,7 @@ else
 fi
 
 calls=$(systemctl_calls "$out" SYSTEMCTL_RERUN)
-if printf '%s\n' "$calls" | grep -Eq "$START_RE"; then
+if grep -Eq "$START_RE" <<<"$calls"; then
   pass "re-run: postinst starts the service when the config exists"
 else
   fail "re-run: postinst starts the service when the config exists" \
@@ -895,14 +865,14 @@ else
   fail "service failing: installer exits nonzero" "got '${installer_exit:-<no marker>}'"
 fi
 
-if printf '%s\n' "$out" | grep -qF 'ci-journal-stub: enigma-sensor service log line'; then
+if grep -qF 'ci-journal-stub: enigma-sensor service log line' <<<"$out"; then
   pass "service failing: installer prints the service journal"
 else
   fail "service failing: installer prints the service journal" \
     "the journalctl stub's line is not in the output"
 fi
 
-if printf '%s\n' "$out" | grep -qF 'Enigma Sensor installed and configured.'; then
+if grep -qF 'Enigma Sensor installed and configured.' <<<"$out"; then
   fail "service failing: installer does not print the success line" \
     "'Enigma Sensor installed and configured.' is in the output"
 else

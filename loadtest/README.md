@@ -8,7 +8,7 @@ System) traffic on the host while the sensor captures it, then summarises contai
 - `.dockerignore` excludes `bin/` and `loadtest/`, so `Dockerfile.sensor` cannot copy the sensor
   binary or its config and the sensor image fails to build.
 - `configs/sensor-config.json` keeps the placeholder `network_id`, which the sensor rejects at
-  startup. It also sets `load_test` and `zeek.path`, which the sensor ignores.
+  startup. It also sets `load_test`, which the sensor ignores.
 - The sensor container writes captures to `loadtest/captures/`, but the script counts files in
   `../captures/`.
 

@@ -141,7 +141,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 covers building, testing, CI, packaging and releasing. Read the relevant section before changing
 behaviour, and link to those files rather than copying their content here.
 
-Other references: `installer/linux/zeek/README.md` (bundled Zeek packages), `installer/windows/README.md`
+Other references: `installer/linux/zeek/README.md` (bundled Linux Zeek), `installer/windows/README.md`
 (Windows installer).
 
 ## Architecture decisions
@@ -200,7 +200,7 @@ GOOS=windows GOARCH=amd64 go vet ./...    # compile-check Windows code and tests
 GOOS=darwin GOARCH=amd64 go vet ./...
 gofmt -l .                                # no format gate in CI; keep this empty
 golangci-lint run ./...                   # CI fails on any finding, per GOOS (.golangci.yml)
-bash scripts/test-linux-install.sh        # needs docker, dos2unix, fakeroot
+bash scripts/test-linux-install.sh        # needs docker, dos2unix, fakeroot, libmaxminddb0, libzmq5, libkrb5-3
 ```
 
 `GOOS=windows go test` does not work from Linux (exec format error). Lint with
@@ -222,13 +222,16 @@ bash scripts/test-linux-install.sh        # needs docker, dos2unix, fakeroot
   `uploadRecords` in `ingest/` and for the old `uploadExcelMethod` in `publish/`
 - `internal/records/`: maps Zeek JSON logs into the typed records of `sensor_records.proto`
 - `internal/metadata/`: metadata sent with every upload
+- `internal/zeekruntime/`: finds the Zeek binary per platform and the environment to run it with
+  (the Linux bundle, `/opt/zeek` on macOS, the extracted runtime on Windows)
 - `internal/pcapingest/`: offline PCAP directory watcher
 - `internal/flowlogs/`: Azure VNet flow log poller (B1CF-2140): reads new blob records, converts
   flow tuples into Zeek-shaped `conn` records (`convert.go`), uploads them through the shared
   `LogUploader`, and commits its state file only when the upload did not return `api.ErrNotBuffered`
 - `internal/collect_logs/`: support bundle (tar.gz on Unix, zip on Windows)
-- `installer/`: Linux installer script, Debian package, bundled Zeek debs, Windows Inno Setup script
-  and Zeek runtime zip
+- `installer/`: Linux installer script, Debian package, the vendored Zeek package and
+  `linux/zeek/stage-bundle.sh` that unpacks it into the bundle, Windows Inno Setup script and Zeek
+  runtime zip
 - `loadtest/`: Docker Compose load generator, currently broken
 
 ## Upload Contract
@@ -279,9 +282,14 @@ touches all of those repos.
 
 ## Traps
 
-- **Zeek path is hardcoded.** Linux and macOS run `/opt/zeek/bin/zeek`; Windows runs
-  `zeek-windows/zeek-runtime-win64/bin/zeek.exe` relative to the working directory. `zeek.path`
-  exists in the config struct but is never read.
+- **Linux runs only its bundled Zeek.** `internal/zeekruntime` resolves it at
+  `<binary dir>/../lib/enigma-sensor/zeek` (`/usr/local/lib/enigma-sensor/zeek` in the `.deb` and
+  Docker) and sets `ZEEKPATH`, `ZEEK_PLUGIN_PATH` and `ZEEK_SPICY_MODULE_PATH` to it, dropping any
+  inherited value and `ZEEK_PLUGIN_ACTIVATE`. Never add an `/opt/zeek` fallback or a Zeek package
+  dependency on Linux: a system Zeek (for example 9.x) leaks in its scripts or plugins (ADR 0006).
+  The installer never touches a system Zeek, apt holds or apt sources. macOS runs
+  `/opt/zeek/bin/zeek`; Windows runs `zeek-windows/zeek-runtime-win64/bin/zeek.exe` relative to the
+  working directory. `zeek.path` exists in the config struct but is never read.
 - **Zeek scripts differ by platform.** Linux and macOS pass the scripts embedded in
   `internal/processor/common/zeekscripts/` on the command line. Windows loads
   `site/custom-scripts/main.zeek` from `installer/windows/zeek-runtime-win64.zip`, which carries

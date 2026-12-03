@@ -1,10 +1,32 @@
 # Simplified Dockerfile for Performance Testing
+
+# The bundled Zeek runtime, staged the same way as the main Dockerfile: unpacked from
+# the vendored zeek-lts-core package into the layout the sensor resolves relative to
+# its binary (/usr/local/bin/../lib/enigma-sensor/zeek). stage-bundle.sh runs the
+# staged binary to check its version, so this stage needs Zeek's shared libraries.
+FROM ubuntu:24.04 AS zeek-bundle
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libpcap0.8t64 \
+        libssl3t64 \
+        libmaxminddb0 \
+        libzmq5 \
+        libkrb5-3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY installer/linux/zeek/ /tmp/zeek/
+RUN bash /tmp/zeek/stage-bundle.sh /tmp/zeek/ubuntu-22.04 /usr/local/lib/enigma-sensor/zeek
+
+
 FROM ubuntu:24.04
 
 # Set non-interactive mode to avoid prompts
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install dependencies including Zeek for log analysis
+# Install dependencies, including the shared libraries the bundled Zeek links against
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tcpdump \
     ca-certificates \
@@ -14,21 +36,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     wget \
     gnupg \
     software-properties-common \
+    libpcap0.8t64 \
+    libssl3t64 \
+    libmaxminddb0 \
+    libzmq5 \
+    libkrb5-3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Zeek from the 24.04 packages bundled in the repository, as the main
-# Dockerfile does.
-COPY installer/linux/zeek/ubuntu-24.04/ /tmp/zeek/
-RUN apt-get update \
-    && (cd /tmp/zeek && sha256sum -c SHA256SUMS) \
-    && apt-get install -y --no-install-recommends /tmp/zeek/*.deb \
-    && rm -rf /tmp/zeek /var/lib/apt/lists/*
+# The bundled Zeek, checked again here so a missing runtime library fails the build.
+COPY --from=zeek-bundle /usr/local/lib/enigma-sensor/zeek /usr/local/lib/enigma-sensor/zeek
+RUN /usr/local/lib/enigma-sensor/zeek/bin/zeek --version | grep -q ' version 8\.0\.10$'
 
 # Create app directory
 WORKDIR /app
 
-# Copy sensor binary
-COPY bin/enigma-sensor /app/bin/enigma-sensor
+# Copy sensor binary next to the bundled Zeek it resolves at ../lib/enigma-sensor/zeek
+COPY bin/enigma-sensor /usr/local/bin/enigma-sensor
 
 # Copy configuration file
 COPY loadtest/configs/sensor-config.json /app/config.json
@@ -37,14 +60,14 @@ COPY loadtest/configs/sensor-config.json /app/config.json
 # zeekscripts package, so no separate copy is needed here.
 
 # Create necessary directories with proper permissions
-RUN mkdir -p /app/captures /app/logs /app/bin /app/loadtest/configs && \
+RUN mkdir -p /app/captures /app/logs /app/loadtest/configs && \
     chmod 777 /app/captures /app/logs
 
 # Make sensor executable
-RUN chmod +x /app/bin/enigma-sensor
+RUN chmod +x /usr/local/bin/enigma-sensor
 
 # Run as root to allow packet capture (needed for tcpdump/packet capture)
 USER root
 
 # Default command
-CMD ["/app/bin/enigma-sensor"]
+CMD ["/usr/local/bin/enigma-sensor"]

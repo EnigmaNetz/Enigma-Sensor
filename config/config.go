@@ -80,7 +80,10 @@ type Config struct {
 
 	// Zeek configuration
 	Zeek struct {
-		// Path is the Zeek executable path
+		// Path is ignored on every platform: Linux runs the Zeek bundled with
+		// the sensor, macOS runs /opt/zeek/bin/zeek and Windows runs its
+		// extracted runtime (see internal/zeekruntime). Kept so existing config
+		// files still parse.
 		Path string `json:"path"`
 		// SamplingPercentage is the percentage of traffic to process (0-100)
 		SamplingPercentage float64 `json:"sampling_percentage"`

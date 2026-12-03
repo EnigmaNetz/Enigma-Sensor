@@ -7,14 +7,15 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/google/uuid"
 
 	"EnigmaNetz/Enigma-Go-Sensor/internal/version"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/zeekruntime"
 )
 
 // maxHostIPs limits the number of IP addresses collected to avoid
@@ -230,17 +231,41 @@ func getMacOSVersion() string {
 	return "macOS " + version
 }
 
-func getZeekVersion() string {
-	var zeekPath string
-	switch runtime.GOOS {
-	case "windows":
-		zeekPath = filepath.Join("zeek-windows", "zeek-runtime-win64", "bin", "zeek.exe")
-	default:
-		zeekPath = "/opt/zeek/bin/zeek"
-	}
+// resolveZeek and zeekVersionOutput are seams for tests.
+var (
+	resolveZeek       = zeekruntime.Resolve
+	zeekVersionOutput = runZeekVersion
+)
 
-	cmd := exec.Command(zeekPath, "--version") //nolint:gosec // G204: zeekPath is one of two fixed paths above
-	output, err := cmd.Output()
+// runZeekVersion runs "zeek --version" with the runtime's environment, so the
+// bundled Zeek reports its own version and reads no host Zeek settings.
+func runZeekVersion(rt zeekruntime.Runtime) ([]byte, error) {
+	cmd := exec.Command(rt.Bin, "--version") //nolint:gosec // G204: rt.Bin comes from zeekruntime.Resolve, a fixed location per platform
+	cmd.Env = rt.Env
+	return cmd.Output()
+}
+
+// The Zeek binary cannot change while the sensor runs, so its version is read
+// once per process instead of once per upload batch.
+var (
+	zeekVersionOnce sync.Once
+	zeekVersion     string
+)
+
+// getZeekVersion returns the version of the Zeek the processor runs, or "" if
+// it cannot be found or run. The result is cached for the life of the process.
+func getZeekVersion() string {
+	zeekVersionOnce.Do(func() { zeekVersion = readZeekVersion() })
+	return zeekVersion
+}
+
+// readZeekVersion runs "zeek --version" and parses the version number.
+func readZeekVersion() string {
+	rt, err := resolveZeek()
+	if err != nil {
+		return ""
+	}
+	output, err := zeekVersionOutput(rt)
 	if err != nil {
 		return ""
 	}

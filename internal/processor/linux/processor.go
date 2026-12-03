@@ -13,10 +13,8 @@ import (
 
 	types "EnigmaNetz/Enigma-Go-Sensor/internal/processor/common"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/processor/common/zeekscripts"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/zeekruntime"
 )
-
-// zeekBinary is the path to the Zeek executable
-const zeekBinary = "/opt/zeek/bin/zeek"
 
 // Dependency interfaces for testability
 // FS abstracts file system operations
@@ -37,8 +35,10 @@ type Cmd interface {
 	SetStderr(w io.Writer)
 }
 
+// CmdRunner builds commands. A nil env runs the command with the sensor's
+// environment; a non-nil env replaces it.
 type CmdRunner interface {
-	Command(name string, arg ...string) Cmd
+	Command(name string, env []string, arg ...string) Cmd
 }
 
 // Real implementations
@@ -59,8 +59,9 @@ func (r *realCmd) SetStderr(w io.Writer) { r.cmd.Stderr = w }
 
 type realCmdRunner struct{}
 
-func (realCmdRunner) Command(name string, arg ...string) Cmd {
-	cmd := exec.Command(name, arg...) //nolint:gosec // G204: callers pass the fixed Zeek path and built arguments
+func (realCmdRunner) Command(name string, env []string, arg ...string) Cmd {
+	cmd := exec.Command(name, arg...) //nolint:gosec // G204: callers pass the resolved Zeek path and built arguments
+	cmd.Env = env
 	cmd.WaitDelay = types.ZeekWaitDelay
 	return &realCmd{cmd: cmd}
 }
@@ -71,24 +72,34 @@ func (realCmdRunner) Command(name string, arg ...string) Cmd {
 type Processor struct {
 	fs        FS
 	cmdRunner CmdRunner
-	zeekPath  string
+	zeek      zeekruntime.Runtime
+	// zeekErr is why Zeek could not be resolved; ProcessPCAP returns it.
+	zeekErr error
 }
 
+// NewProcessor resolves the Zeek to run (zeekruntime.Resolve). A missing Zeek
+// does not stop the sensor starting; each ProcessPCAP returns the error.
 func NewProcessor() *Processor {
-	return &Processor{
-		fs:        realFS{},
-		cmdRunner: realCmdRunner{},
-		zeekPath:  zeekBinary,
+	rt, err := zeekruntime.Resolve()
+	if err != nil {
+		log.Printf("[processor] ERROR: %v; captures cannot be processed", err)
+	} else {
+		log.Printf("[processor] Using Zeek %s (Zeek root %s)", rt.Bin, rt.Root)
 	}
+	return &Processor{fs: realFS{}, cmdRunner: realCmdRunner{}, zeek: rt, zeekErr: err}
 }
 
-// For tests
-func NewProcessorWithDeps(fs FS, cmdRunner CmdRunner, zeekPath string) *Processor {
-	return &Processor{fs: fs, cmdRunner: cmdRunner, zeekPath: zeekPath}
+// NewProcessorWithDeps is NewProcessor with its dependencies injected, for tests.
+func NewProcessorWithDeps(fs FS, cmdRunner CmdRunner, rt zeekruntime.Runtime) *Processor {
+	return &Processor{fs: fs, cmdRunner: cmdRunner, zeek: rt}
 }
 
 // ProcessPCAP runs Zeek on the given PCAP, converts logs to XLSX, and returns their paths
 func (p *Processor) ProcessPCAP(pcapPath string, opts types.ProcessOptions) (types.ProcessedData, error) {
+	if p.zeekErr != nil {
+		return types.ProcessedData{}, fmt.Errorf("zeek unavailable: %w", p.zeekErr)
+	}
+
 	// Use the directory containing the PCAP as the run directory
 	runDir := filepath.Dir(pcapPath)
 	log.Printf("[processor] Run directory: %s", runDir)
@@ -114,8 +125,8 @@ func (p *Processor) ProcessPCAP(pcapPath string, opts types.ProcessOptions) (typ
 		log.Printf("[processor] WARNING: could not add JA3/JA4 fingerprint script: %v; ja3_ja4.log/ja4s.log will be empty and TLS device-role classification cannot run", err)
 	}
 
-	log.Printf("[processor] Running Zeek: %s %v", p.zeekPath, zeekArgs)
-	cmd := p.cmdRunner.Command(p.zeekPath, zeekArgs...)
+	log.Printf("[processor] Running Zeek: %s %v", p.zeek.Bin, zeekArgs)
+	cmd := p.cmdRunner.Command(p.zeek.Bin, p.zeek.Env, zeekArgs...)
 	stderrTail := types.NewTailBuffer(types.ZeekStderrTailBytes)
 	cmd.SetStdout(os.Stdout)
 	cmd.SetStderr(io.MultiWriter(os.Stderr, stderrTail))

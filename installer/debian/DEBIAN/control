@@ -4,6 +4,6 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: Brian Conn <brian.conn@getenigma.ai>
-Depends: zeek-lts-core | zeek-core, tcpdump
+Depends: libc6 (>= 2.34), libgcc-s1 (>= 3.0), libstdc++6 (>= 12), libpcap0.8 (>= 1.7.3) | libpcap0.8t64 (>= 1.7.3), libssl3 (>= 3.0.0~~alpha1) | libssl3t64 (>= 3.0.0~~alpha1), libmaxminddb0 (>= 1.0.2), libzmq5 (>= 4.0.1+dfsg), libkrb5-3 (>= 1.6.dfsg.2), zlib1g (>= 1:1.1.4), tcpdump
 Description: Enigma Go Sensor
  A service that runs the Enigma Go Sensor in continuous mode as a systemd service.

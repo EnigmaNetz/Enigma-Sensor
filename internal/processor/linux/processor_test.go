@@ -14,10 +14,28 @@ import (
 	"testing"
 
 	types "EnigmaNetz/Enigma-Go-Sensor/internal/processor/common"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/zeekruntime"
 )
+
+// testRuntime stands in for the resolved bundle; no real Zeek runs.
+var testRuntime = zeekruntime.Runtime{
+	Bin:  "/usr/local/lib/enigma-sensor/zeek/bin/zeek",
+	Root: "/usr/local/lib/enigma-sensor/zeek",
+	Env:  []string{"PATH=/usr/bin", "ZEEKPATH=.:/usr/local/lib/enigma-sensor/zeek/share/zeek"},
+}
+
+// skipWithoutBundledZeek skips an integration test when no Zeek bundle sits next
+// to the test binary, which is always the case under go test.
+func skipWithoutBundledZeek(t *testing.T) {
+	t.Helper()
+	if _, err := zeekruntime.Resolve(); err != nil {
+		t.Skipf("bundled Zeek not available: %v", err)
+	}
+}
 
 // TestProcessPCAP verifies that ProcessPCAP processes a valid PCAP file and produces non-empty XLSX log paths. Skips if the test PCAP file is not found.
 func TestProcessPCAP(t *testing.T) {
+	skipWithoutBundledZeek(t)
 	p := NewProcessor()
 
 	// This test assumes Zeek is installed and a valid PCAP is available.
@@ -36,12 +54,49 @@ func TestProcessPCAP(t *testing.T) {
 	}
 }
 
-// TestZeekNotInstalled is a placeholder for testing behavior when Zeek is not installed. Requires refactor for true unit test.
+// TestZeekNotInstalled: when the Zeek bundle could not be resolved, ProcessPCAP
+// returns that error before doing any work, and Zeek is never run.
 func TestZeekNotInstalled(t *testing.T) {
-	_ = NewProcessor()
-	// Temporarily set zeekBinary to a non-existent path (requires refactor to allow injection for true unit test)
-	// This is a placeholder for how you'd test Zeek not being present.
-	// t.Skip("TODO: Refactor to allow zeekBinary injection for unit test.")
+	resolveErr := fmt.Errorf("bundled Zeek not found at /usr/local/lib/enigma-sensor/zeek/bin/zeek: %w", os.ErrNotExist)
+	runner := &capturingCmdRunner{}
+	p := &Processor{fs: fakeFS{}, cmdRunner: runner, zeekErr: resolveErr}
+	runDir := t.TempDir()
+
+	_, err := p.ProcessPCAP(filepath.Join(runDir, "test.pcap"), types.ProcessOptions{SamplingPercentage: 100})
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "/usr/local/lib/enigma-sensor/zeek/bin/zeek") {
+		t.Fatalf("expected the resolve error, got %v", err)
+	}
+	if runner.called {
+		t.Fatal("Zeek was run although it could not be resolved")
+	}
+	if entries, _ := os.ReadDir(runDir); len(entries) != 0 {
+		t.Fatalf("expected no files written to the run directory, got %d", len(entries))
+	}
+}
+
+// The resolved bundle binary and its environment are what Zeek runs with.
+func TestProcessPCAP_RunsBundledZeekWithEnv(t *testing.T) {
+	runner := &capturingCmdRunner{}
+	p := NewProcessorWithDeps(fakeFS{}, runner, testRuntime)
+	_, _ = p.ProcessPCAP(filepath.Join(t.TempDir(), "test.pcap"), types.ProcessOptions{SamplingPercentage: 100})
+
+	if runner.name != testRuntime.Bin {
+		t.Errorf("ran %q, want %q", runner.name, testRuntime.Bin)
+	}
+	if strings.Join(runner.env, "\n") != strings.Join(testRuntime.Env, "\n") {
+		t.Errorf("env = %v, want %v", runner.env, testRuntime.Env)
+	}
+}
+
+func TestRealCmdRunner_Env(t *testing.T) {
+	env := []string{"ZEEKPATH=/x"}
+	c, ok := realCmdRunner{}.Command("zeek", env, "--version").(*realCmd)
+	if !ok {
+		t.Fatal("expected *realCmd")
+	}
+	if len(c.cmd.Env) != 1 || c.cmd.Env[0] != "ZEEKPATH=/x" {
+		t.Errorf("cmd.Env = %v, want %v", c.cmd.Env, env)
+	}
 }
 
 // TestMissingLogFiles is a placeholder for testing behavior when Zeek runs but does not produce expected log files. Requires mocking for full coverage.
@@ -53,6 +108,7 @@ func TestMissingLogFiles(t *testing.T) {
 
 // TestMetadataContent verifies that ProcessPCAP output includes expected metadata fields such as 'zeek_out_dir' and a valid 'timestamp'. Skips if the test PCAP file is not found.
 func TestMetadataContent(t *testing.T) {
+	skipWithoutBundledZeek(t)
 	p := NewProcessor()
 	pcapPath := "/tmp/test.pcap"
 	if _, err := os.Stat(pcapPath); os.IsNotExist(err) {
@@ -89,9 +145,17 @@ func (fakeFS) Rename(string, string) error        { return nil }
 // capturingCmdRunner records the args handed to Command. The fingerprint scripts
 // are appended before Command is called, so Run can abort immediately (returning
 // an error) without affecting what was captured.
-type capturingCmdRunner struct{ args []string }
+type capturingCmdRunner struct {
+	called bool
+	name   string
+	env    []string
+	args   []string
+}
 
-func (r *capturingCmdRunner) Command(name string, arg ...string) Cmd {
+func (r *capturingCmdRunner) Command(name string, env []string, arg ...string) Cmd {
+	r.called = true
+	r.name = name
+	r.env = env
 	r.args = arg
 	return stubCmd{}
 }
@@ -120,7 +184,7 @@ func TestProcessPCAP_JA3JA4ScriptMaterialized(t *testing.T) {
 	pcapPath := filepath.Join(runDir, "test.pcap")
 
 	runner := &capturingCmdRunner{}
-	p := NewProcessorWithDeps(fakeFS{}, runner, zeekBinary)
+	p := NewProcessorWithDeps(fakeFS{}, runner, testRuntime)
 
 	// Run() errors to skip real Zeek; args were already captured at Command().
 	_, _ = p.ProcessPCAP(pcapPath, types.ProcessOptions{SamplingPercentage: 100})
@@ -138,7 +202,7 @@ func TestProcessPCAP_JA3JA4ScriptMaterialized(t *testing.T) {
 // Zeek must write JSON logs: the uploader reads nothing else (B1CF-2108).
 func TestProcessPCAP_ZeekWritesJSONLogs(t *testing.T) {
 	runner := &capturingCmdRunner{}
-	p := NewProcessorWithDeps(fakeFS{}, runner, zeekBinary)
+	p := NewProcessorWithDeps(fakeFS{}, runner, testRuntime)
 	_, _ = p.ProcessPCAP(filepath.Join(t.TempDir(), "test.pcap"), types.ProcessOptions{SamplingPercentage: 100})
 
 	found := false
@@ -197,7 +261,7 @@ type fakeCmdRunner struct {
 	cmd *fakeCmd
 }
 
-func (r *fakeCmdRunner) Command(name string, arg ...string) Cmd { return r.cmd }
+func (r *fakeCmdRunner) Command(name string, env []string, arg ...string) Cmd { return r.cmd }
 
 // captureLogs redirects the standard logger into a buffer for the duration of
 // the test and restores it afterwards.
@@ -216,7 +280,7 @@ func runProcessPCAPWithFake(t *testing.T, fc *fakeCmd) (string, error) {
 	t.Helper()
 	buf := captureLogs(t)
 	pcapPath := filepath.Join(t.TempDir(), "capture.pcap")
-	p := NewProcessorWithDeps(realFS{}, &fakeCmdRunner{cmd: fc}, "/opt/zeek/bin/zeek")
+	p := NewProcessorWithDeps(realFS{}, &fakeCmdRunner{cmd: fc}, testRuntime)
 	_, err := p.ProcessPCAP(pcapPath, types.ProcessOptions{SamplingPercentage: 100})
 	return buf.String(), err
 }

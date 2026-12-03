@@ -23,16 +23,26 @@ jobs:
         go-version: '1.27.x'
         cache: true
 
+    # The Zeek libraries are for stage-bundle.sh, which runs the bundled zeek to check its version.
     - name: Install packaging dependencies
-      run: sudo apt-get update && sudo apt-get install -y dos2unix fakeroot
+      run: sudo apt-get update && sudo apt-get install -y dos2unix fakeroot libmaxminddb0 libzmq5 libkrb5-3
 
     - name: Run Linux install test
       run: bash scripts/test-linux-install.sh
 
-    # Docker's ignore-negation semantics decide whether the bundled Zeek debs
-    # reach the build context, so an actual build is the only proof.
+    # Docker's ignore-negation semantics decide whether the vendored Zeek package
+    # reaches the build context, so an actual build is the only proof.
     - name: Build Docker image
       run: docker build -t enigma-sensor:citest .
 
     - name: Verify bundled Zeek in the image
-      run: docker run --rm --entrypoint /opt/zeek/bin/zeek enigma-sensor:citest --version | grep 'version 8\.0\.'
+      run: docker run --rm --entrypoint /usr/local/lib/enigma-sensor/zeek/bin/zeek enigma-sensor:citest --version | grep ' version 8\.0\.10$'
+
+    # The image runs only the bundled Zeek; a system Zeek at /opt/zeek must not be there.
+    - name: Verify the image has no /opt/zeek
+      run: |
+        state=$(docker run --rm --entrypoint /bin/sh enigma-sensor:citest -c 'if [ -e /opt/zeek ]; then echo present; else echo absent; fi')
+        if [ "$state" != "absent" ]; then
+          echo "::error::/opt/zeek check in the image returned '$state', expected 'absent'"
+          exit 1
+        fi

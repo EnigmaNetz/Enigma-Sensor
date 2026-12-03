@@ -1,8 +1,8 @@
 #!/bin/bash
 set -eu
 
-# Resolve the directory holding this script so the bundled Zeek packages and the
-# sensor package are found regardless of the caller's working directory.
+# Resolve the directory holding this script so the sensor package is found
+# regardless of the caller's working directory.
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 
 # --- User-provided variables ---
@@ -103,11 +103,11 @@ fi
 
 case "$OS_ID" in
   ubuntu|debian)
-    # --- Refuse Ubuntu releases Zeek 8.0 cannot run on ---
+    # --- Refuse Ubuntu releases the bundled Zeek cannot run on ---
     # Ubuntu 20.04 and older are end of life and ship glibc 2.31 with libssl1.1,
-    # below the libc6 >= 2.34 and libssl3 that Zeek 8.0 requires. Both the
-    # bundled packages and the OpenSUSE fallback fail there, so stop before
-    # spending an apt run on a host that cannot work. Debian is unaffected.
+    # below the libc6 >= 2.34 and libssl3 that the sensor's bundled Zeek 8.0
+    # needs, so stop before spending an apt run on a host that cannot work.
+    # Debian is unaffected.
     if [ "$OS_ID" = "ubuntu" ]; then
       UBUNTU_MAJOR=${VERSION_ID%%.*}
       case "$UBUNTU_MAJOR" in
@@ -116,7 +116,7 @@ case "$OS_ID" in
           if [ "$UBUNTU_MAJOR" -le 20 ]; then
             echo "ERROR: Ubuntu $VERSION_ID is not supported by the Enigma Sensor installer."
             echo "  Ubuntu 20.04 and older are end of life and ship glibc 2.31 with libssl1.1."
-            echo "  Zeek 8.0 requires libc6 >= 2.34 and libssl3, so it cannot be installed here."
+            echo "  The sensor's bundled Zeek 8.0 needs libc6 >= 2.34 and libssl3, so it cannot run here."
             echo "  Use Ubuntu 22.04 or later, or run the sensor in Docker:"
             echo "    docker run ... ghcr.io/enigmanetz/enigma-sensor:latest"
             exit 1
@@ -126,14 +126,8 @@ case "$OS_ID" in
     fi
 
     export DEBIAN_FRONTEND=noninteractive
-    # --- Ensure base tooling is installed ---
-    # tcpdump lives here, not with Zeek: the sensor package depends on it and the
-    # Zeek step below is best effort, so it must not be skipped by a Zeek failure.
-    apt update
-    apt install -y curl gpg tcpdump
 
     # --- Find the Enigma Sensor .deb package ---
-    # Found before Zeek so it can be installed in the same apt transaction (below).
     sensor_debs=("$SCRIPT_DIR"/*.deb)
     if [ ! -e "${sensor_debs[0]}" ]; then
       sensor_debs=(./*.deb)
@@ -144,171 +138,67 @@ case "$OS_ID" in
       exit 1
     fi
 
-    # --- Install Zeek from the packages bundled in the release ---
-    # The bundle is exactly Zeek 8.0.10-0 (the zeek-lts packages), pinned to avoid
-    # breaking changes from newer Zeek releases. apt, not dpkg, so Zeek's shared
-    # library dependencies resolve from the distribution's own repositories.
-    #
-    # The release carries one set per Ubuntu build channel: the 24.04 build needs
-    # glibc 2.38, so 22.04 and Debian take the 22.04 build, which also runs on later
-    # releases.
-    #
-    # The sensor package joins the transaction: zeek-lts-* conflict with the
-    # zeek-core an earlier release installed, which the installed sensor package
-    # depends on. Swapping them together lets apt replace both instead of removing
-    # the sensor to resolve the conflict.
-    install_zeek_bundled() {
-      local zeek_dir="$SCRIPT_DIR/zeek/ubuntu-22.04"
-      if [ "$OS_ID" = "ubuntu" ] && [ "${UBUNTU_MAJOR:-0}" -ge 24 ] 2>/dev/null; then
-        zeek_dir="$SCRIPT_DIR/zeek/ubuntu-24.04"
-      fi
-      [ -d "$zeek_dir" ] || return 1
-      echo "Installing Zeek from the bundled packages in $zeek_dir"
-      if [ ! -f "$zeek_dir/SHA256SUMS" ]; then
-        echo "ERROR: the bundled Zeek packages carry no SHA256SUMS manifest."
-        return 1
-      fi
-      if ! ( cd "$zeek_dir" && sha256sum -c SHA256SUMS ); then
-        echo "ERROR: the bundled Zeek packages fail checksum verification."
-        return 1
-      fi
-      # Install exactly the files the manifest lists. A glob installs whatever
-      # .deb is present, so a local user who drops one into an unpacked release
-      # directory gets its maintainer scripts run as root.
-      zeek_debs=()
-      while read -r _ zeek_deb_name; do
-        [ -n "$zeek_deb_name" ] || continue
-        [ -f "$zeek_dir/$zeek_deb_name" ] || return 1
-        zeek_debs+=("$zeek_dir/$zeek_deb_name")
-      done < "$zeek_dir/SHA256SUMS"
-      [ "${#zeek_debs[@]}" -gt 0 ] || return 1
-      # --no-install-recommends matches the Dockerfile so the published image and
-      # a host install resolve the same package closure.
-      if ! apt-get install -y --no-install-recommends "${zeek_debs[@]}" "$PKG"; then
-        echo "ERROR: apt could not install the bundled Zeek packages from $zeek_dir."
-        echo "       An unmet libc6 or libssl3 dependency means this bundle does not match $OS_ID $VERSION_ID."
-        return 1
-      fi
-      # Retire the third-party repository a previous installer version configured.
-      rm -f /etc/apt/trusted.gpg.d/security_zeek.gpg \
-            /etc/apt/sources.list.d/security:zeek.list
-      return 0
-    }
-
-    # --- Fall back to the OpenSUSE repository when the bundle is unavailable ---
-    ZEEK_OBS_KEYRING=/usr/share/keyrings/security_zeek.gpg
-    ZEEK_OBS_SOURCES=/etc/apt/sources.list.d/security:zeek.list
-
-    # Remove the key and the apt source together so a failed fallback never
-    # leaves a configured third-party repository behind.
-    zeek_obs_cleanup() {
-      rm -f "$ZEEK_OBS_KEYRING" "$ZEEK_OBS_SOURCES"
-    }
-
-    install_zeek_obs() {
-      case "$VERSION_ID" in
-        "22.04")
-          ZEEK_RELEASE="xUbuntu_22.04"
-          ;;
-        "24.04")
-          ZEEK_RELEASE="xUbuntu_24.04"
-          ;;
-        *)
-          echo "ERROR: the OpenSUSE Zeek fallback supports Ubuntu 22.04 and 24.04 only, not $OS_ID $VERSION_ID."
-          return 1
-          ;;
-      esac
-      if ! grep -q 'security:/zeek' "$ZEEK_OBS_SOURCES" 2>/dev/null; then
-        # Fetch the key into a private temporary directory first. Piping curl
-        # into gpg into tee hides a curl failure behind tee's exit status and
-        # leaves an apt source backed by an empty key, and a derived .gpg name
-        # in /tmp is a target a local process can pre-create as a symlink.
-        ZEEK_KEY_DIR=$(mktemp -d) || return 1
-        if ! curl -fsSL "https://download.opensuse.org/repositories/security:zeek/${ZEEK_RELEASE}/Release.key" -o "$ZEEK_KEY_DIR/key.asc"; then
-          rm -rf "$ZEEK_KEY_DIR"
-          echo "ERROR: Unable to download the OpenSUSE Zeek repository key."
-          return 1
-        fi
-        if ! gpg --dearmor < "$ZEEK_KEY_DIR/key.asc" > "$ZEEK_KEY_DIR/key.gpg"; then
-          rm -rf "$ZEEK_KEY_DIR"
-          return 1
-        fi
-        # signed-by scopes the key to this repository; trusted.gpg.d would trust
-        # it for every repository on the host.
-        if ! mv "$ZEEK_KEY_DIR/key.gpg" "$ZEEK_OBS_KEYRING"; then
-          rm -rf "$ZEEK_KEY_DIR"
-          return 1
-        fi
-        rm -rf "$ZEEK_KEY_DIR"
-        echo "deb [signed-by=$ZEEK_OBS_KEYRING] https://download.opensuse.org/repositories/security:/zeek/${ZEEK_RELEASE}/ /" > "$ZEEK_OBS_SOURCES" || { zeek_obs_cleanup; return 1; }
-        apt update || { zeek_obs_cleanup; return 1; }
-      fi
-      # Constrain to the 8.0.x line: 8.1 and later carry breaking changes the
-      # sensor cannot take. The repository's plain zeek-core moved to 9.0, so 8.0
-      # comes from the zeek-lts packages. zeekctl-lts and zeek-lts-client match the
-      # bundle and depend on the exact zeek-lts-core version, so apt upgrade cannot
-      # drift it off 8.0. The sensor package joins the transaction for the same
-      # reason as in install_zeek_bundled.
-      apt-get install -y 'zeek-lts-core=8.0.*' 'zeekctl-lts=8.0.*' 'zeek-lts-client=8.0.*' "$PKG" \
-        || { zeek_obs_cleanup; return 1; }
-    }
-
-    if install_zeek_bundled; then
-      echo "Zeek installed from bundled packages."
-    elif install_zeek_obs; then
-      echo "WARNING: bundled Zeek packages unavailable; installed Zeek from the OpenSUSE repository."
-    else
-      echo "WARNING: Zeek installation failed. Continuing to the sensor package install."
-      echo "         The sensor requires Zeek 8.0.x at /opt/zeek/bin/zeek and will not run without it."
+    # --- Install the Enigma Sensor package ---
+    # The package carries its own Zeek 8.0.10 at /usr/local/lib/enigma-sensor/zeek
+    # and depends only on shared libraries and tcpdump. apt, not dpkg, so those
+    # resolve from the distribution's own repositories; --no-install-recommends
+    # matches the Dockerfile. A system Zeek is never installed, removed or
+    # changed: /opt/zeek, its packages, apt holds and apt sources stay as they are.
+    # Not fatal: a broken source left by an earlier installer (for example the old
+    # OpenSUSE Zeek repository) makes the update fail without affecting the
+    # distribution's own lists. A library that is really missing fails the install below.
+    if ! apt-get update; then
+      echo "WARNING: apt-get update failed (see above); continuing with the existing package lists."
     fi
-
-    # --- Warn when the installed Zeek is off the supported line ---
-    # zeek-core is what releases before 8.0.10 installed. Anything below 8.0.10 is
-    # missing security fixes: a host whose Zeek upgrade failed keeps its old Zeek
-    # and its sensor, so say so loudly rather than exit as if it were current.
-    ZEEK_MIN_VERSION=8.0.10-0
-    # Only a fully installed package counts: one that unpacked but failed to
-    # configure still reports its version.
-    zeek_installed_version() {
-      local state
-      state=$(dpkg-query -W -f='${Status} ${Version}' "$1" 2>/dev/null) || return 1
-      case "$state" in
-        "install ok installed "*) echo "${state#install ok installed }" ;;
-        *) return 1 ;;
-      esac
-    }
-    ZEEK_VER=$(zeek_installed_version zeek-lts-core || zeek_installed_version zeek-core || echo none)
-    case "$ZEEK_VER" in
-      8.0.*)
-        if dpkg --compare-versions "$ZEEK_VER" lt "$ZEEK_MIN_VERSION"; then
-          echo "WARNING: ******************************************************************"
-          echo "WARNING: Zeek $ZEEK_VER is installed, older than $ZEEK_MIN_VERSION, and is missing"
-          echo "WARNING: security fixes. The Zeek upgrade failed; see the errors above."
-          echo "WARNING: Fix the cause and re-run this script."
-          echo "WARNING: ******************************************************************"
-          ZEEK_OUTDATED=1
-        fi
-        ;;
-      *) echo "WARNING: Zeek version '$ZEEK_VER' is outside the supported 8.0.x line." ;;
-    esac
-
-    # --- Install Enigma Sensor .deb package ---
-    # Skipped when the Zeek step already installed this exact package with Zeek, so
-    # the service is not stopped and started a second time.
-    PKG_VERSION=$(dpkg-deb -f "$PKG" Version)
-    if [ "$(dpkg-query -W -f='${Status} ${Version}' enigma-sensor 2>/dev/null || true)" != "install ok installed $PKG_VERSION" ]; then
-      if ! dpkg -i "$PKG"; then
-        apt-get install -f -y || true
-      fi
-    fi
-    # apt-get install -f resolves a broken install by removing the package and
-    # exits 0, so check the end state instead of trusting the exit status.
-    if [ "$(dpkg-query -W -f='${Status}' enigma-sensor 2>/dev/null || true)" != "install ok installed" ]; then
-      echo "ERROR: the Enigma Sensor package could not be installed."
-      echo "       Its dependencies (zeek-lts-core, tcpdump) are not satisfied on this host."
-      echo "       Install Zeek 8.0.x and re-run this script."
+    if ! apt-get install -y --no-install-recommends "$PKG"; then
+      echo "ERROR: apt could not install $PKG."
+      echo "       See the apt errors above: an unmet libc6 or libssl3 dependency means"
+      echo "       $OS_ID $VERSION_ID is too old for the sensor's bundled Zeek."
       exit 1
     fi
+    if [ "$(dpkg-query -W -f='${Status}' enigma-sensor 2>/dev/null || true)" != "install ok installed" ]; then
+      echo "ERROR: the Enigma Sensor package could not be installed."
+      exit 1
+    fi
+
+    # --- Check the bundled Zeek runs ---
+    # --version reads no scripts or plugins, so a system Zeek or ZEEK* variables
+    # in this shell cannot affect it.
+    BUNDLED_ZEEK=/usr/local/lib/enigma-sensor/zeek/bin/zeek
+    BUNDLED_ZEEK_VERSION=8.0.10
+    zeek_version_out=$("$BUNDLED_ZEEK" --version 2>&1 || true)
+    case "$zeek_version_out" in
+      *" version $BUNDLED_ZEEK_VERSION") ;;
+      *)
+        echo "ERROR: the sensor's bundled Zeek at $BUNDLED_ZEEK does not run as Zeek $BUNDLED_ZEEK_VERSION."
+        echo "       It reported: ${zeek_version_out:-<nothing>}"
+        echo "       Reinstall the package with: apt-get install --reinstall $PKG"
+        # The package's postinst has already started and enabled the service;
+        # without a working Zeek it would delete every capture, so stop it and
+        # keep it from starting at boot. Reinstalling enables it again.
+        systemctl disable --now enigma-sensor 2>/dev/null || true
+        exit 1
+        ;;
+    esac
+
+    # Report what an older installer left behind, so the operator can decide
+    # whether to remove it. Nothing here changes it.
+    if [ -e /opt/zeek ]; then
+      echo "Note: the Zeek at /opt/zeek was left in place, no longer used by the sensor."
+      leftover_zeek=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'zeek*' 2>/dev/null \
+        | awk '$1 ~ /^.i/ { printf "%s ", $2 }' || true)
+      if [ -n "$leftover_zeek" ]; then
+        echo "      Installed Zeek packages: ${leftover_zeek% }"
+        echo "      If nothing else on this host uses them, remove them with: apt-get remove ${leftover_zeek% }"
+      fi
+    fi
+    for zeek_source in /etc/apt/sources.list.d/security:zeek.list /etc/apt/sources.list.d/security:zeek.sources; do
+      if [ -e "$zeek_source" ]; then
+        echo "Note: the OpenSUSE Zeek apt source $zeek_source is still configured."
+        echo "      It can upgrade a system Zeek to a new major version. The sensor no longer"
+        echo "      uses it; remove it if nothing else on this host needs it."
+      fi
+    done
     ;;
   *)
     echo "ERROR: Unsupported Linux distribution: $OS_ID"
@@ -394,10 +284,3 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
 fi
 
 echo "Enigma Sensor installed and configured."
-
-# The sensor runs, but on a Zeek missing security fixes: exit 3 so whatever ran
-# the installer sees a failure rather than a clean install.
-if [ "${ZEEK_OUTDATED:-0}" = "1" ]; then
-  echo "WARNING: Zeek $ZEEK_VER is older than $ZEEK_MIN_VERSION; exiting 3. See the warning above."
-  exit 3
-fi

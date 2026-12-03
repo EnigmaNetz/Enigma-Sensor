@@ -13,12 +13,16 @@ The default branch is `main`. Branch from it and open pull requests against it.
 ## Prerequisites
 
 - Go 1.27
-- Linux or macOS, to run the sensor: root, `tcpdump`, and Zeek 8.0.x at `/opt/zeek/bin/zeek` (the
-  path is fixed in `internal/processor/linux/processor.go`)
+- Linux, to run the sensor: root, `tcpdump`, and the bundled Zeek staged next to the binary (see
+  [Run locally](#run-locally)). It also needs Zeek's shared libraries: `libmaxminddb0`, `libzmq5`
+  and `libkrb5-3` (plus `libssl3` and `libpcap`, which most hosts have)
+- macOS, to run the sensor: root, `tcpdump`, and Zeek 8.0.x at `/opt/zeek/bin/zeek` (the path is
+  fixed in `internal/zeekruntime/resolve_darwin.go`)
 - Windows, to run the sensor: an administrator shell. `pktmon` is built in; Npcap is optional. Zeek
   comes from `installer/windows/zeek-runtime-win64.zip`, which the sensor extracts to
   `zeek-windows/` in its working directory on start
-- For packaging and the Linux install test: `dos2unix`, `fakeroot` and Docker
+- For packaging and the Linux install test: `dos2unix`, `fakeroot`, Docker, and `libmaxminddb0`,
+  `libzmq5` and `libkrb5-3`, because staging the bundle runs the bundled `zeek --version`
 
 ---
 
@@ -40,8 +44,15 @@ Edit `config.json`:
 
 ```sh
 go build -o bin/enigma-sensor ./cmd/enigma-sensor
+bash installer/linux/zeek/stage-bundle.sh installer/linux/zeek/ubuntu-22.04 lib/enigma-sensor/zeek   # Linux, once
 sudo ./bin/enigma-sensor
 ```
+
+On Linux the sensor runs the Zeek at `<binary dir>/../lib/enigma-sensor/zeek`, so with the binary in
+`bin/` the bundle goes in `lib/enigma-sensor/zeek` at the repository root. There is no fallback to
+`/opt/zeek`: without the bundle the sensor logs an error and cannot process captures.
+`stage-bundle.sh` refuses a destination that is not empty, so delete `lib/enigma-sensor/zeek` before
+staging again. Do not commit `lib/`.
 
 On Linux the sensor looks for `/etc/enigma-sensor/config.json` before `./config.json`, so a
 machine with an installed sensor uses the installed config.
@@ -98,13 +109,28 @@ The sensor itself only signs in to Azure with a managed identity, so a live run 
 bash scripts/test-linux-install.sh
 ```
 
-Builds the `.deb`, assembles the release zip layout, and installs it in fresh `ubuntu:22.04`,
-`ubuntu:24.04`, `debian:12` and `debian:13` containers with the OpenSUSE Zeek repository blocked, to
-prove each host installs Zeek from its matching bundled packages. It also checks that a tampered
-bundle is refused, upgrades a host running the previous release's Zeek 8.0.5 packages (taken from git
-history) with edited Zeek config files, and checks that a failed Zeek upgrade keeps the sensor and
-warns that Zeek is outdated. It also checks that an API key containing a quote and backslashes still
-produces valid JSON, and that a key with a control character is refused.
+Proves the sensor package carries its own Zeek 8.0.10, that the installed sensor processes a capture
+with it (including `ja3_ja4` output), and that the installer never installs, removes or changes a
+system Zeek: `/opt/zeek`, Zeek packages, apt holds and apt sources must be byte-identical before and
+after. The OpenSUSE Build Service (OBS) is blocked in every container. The phases:
+
+- Phase 1: builds the `.deb` and assembles the release zip layout. Checks the package ships the bundled
+  `zeek` (mode 0755), its scripts and its plugin directories, installs nothing under `/opt`, and
+  names no Zeek package in any relation. Checks that `stage-bundle.sh` refuses a tampered Zeek
+  package.
+- Phase 2: clean install on `ubuntu:22.04`, `ubuntu:24.04`, `debian:12` and `debian:13`.
+- Phase 3: on `ubuntu:22.04`, a host with a held `zeek-core` 9.0.2 stub whose `/opt/zeek` has broken
+  scripts, a plugin and a Spicy module, the old OBS apt source, and `ZEEK*` variables pointing at
+  all of it. The bundled Zeek must ignore every one.
+- Phases 4 and 5: upgrade of hosts an earlier release installed: 1.9.3 (Zeek 8.0.5 `zeek-core`, on 22.04
+  and 24.04) and 1.9.5 (Zeek 8.0.10 `zeek-lts-core`, on 24.04), with edited Zeek config files. The
+  old packages come from git history.
+- Phase 6: the installer finds the package from its own directory, not the caller's working directory.
+- Phase 7: Ubuntu 20.04 is refused before apt runs.
+- Phase 8: an API key with a quote and backslashes still produces valid JSON, and one with a control
+  character is refused.
+- Phase 9: service start under a faked systemd on `ubuntu:24.04`: `dpkg -i` with no config, a fresh install
+  and upgrade, and a service that fails to start.
 
 ### Windows install test
 
@@ -131,7 +157,7 @@ CI runs in GitHub Actions.
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
 | `go-test.yml` | Push to `main`, every PR | `go test -v -race ./...` on Ubuntu, Windows and macOS; on Ubuntu, also fails if `THIRD_PARTY_NOTICES` is out of date and, on PRs, enforces coverage (line coverage at or above the floor in `.github/coverage-floors.json`, which can only go up, and 80% on changed lines, measured on Linux only, so Windows-only and macOS-only code isn't covered by either check, and generated `*.pb.go` files don't count); `golangci-lint` (`.golangci.yml`) for Linux, Windows and macOS, failing on any finding |
-| `linux-install-test.yml` | Push to `main`, every PR | `scripts/test-linux-install.sh`, then builds the Docker image and checks its Zeek is 8.0.x |
+| `linux-install-test.yml` | Push to `main`, every PR | `scripts/test-linux-install.sh`, then builds the Docker image and checks its bundled Zeek is 8.0.10 and it has no `/opt/zeek` |
 | `windows-install-test.yml` | Push to `main`, every PR | Builds the Windows installer and runs `scripts/test-windows-install.ps1` |
 | `pr-build-artifacts.yml` | PR labelled `build:windows`, `build:linux`, `build:macos` or `build:all` | Builds installers and binaries as workflow artifacts (kept 7 days) |
 | `update-label.yml` | Every PR into `main` | Fails unless the PR has exactly one of `update:optional`, `update:recommended` or `update:security` (see [Release](#release)) |
@@ -160,7 +186,8 @@ protoc -I internal/api/ingest \
 
 `internal/records/records_test.go` checks that Zeek's JSON logs map to the values the
 tab-separated logs gave, on fixtures in `internal/records/testdata`. After a Zeek upgrade or a
-change to the embedded scripts, regenerate them (needs Zeek) and rerun the tests:
+change to the embedded scripts, regenerate them and rerun the tests. The script stages the bundled
+Zeek into a temporary directory (it needs `dpkg-deb` and Zeek's shared libraries, not a system Zeek):
 
 ```sh
 bash internal/records/testdata/regenerate.sh
@@ -181,17 +208,22 @@ cd installer/debian
 ```
 
 Always rebuilds `bin/enigma-sensor-linux`, then writes `bin/enigma-sensor_<version>_amd64.deb`. The
-package installs `/usr/local/bin/enigma-sensor` and a systemd unit, depends on `zeek-lts-core`
-(or the `zeek-core` earlier releases installed) and `tcpdump`, and enables the service on install and starts it only when `/etc/enigma-sensor/config.json` exists. It does not write a config; the installer
+package installs `/usr/local/bin/enigma-sensor`, the bundled Zeek at
+`/usr/local/lib/enigma-sensor/zeek` (staged by `installer/linux/zeek/stage-bundle.sh`) and a systemd
+unit. It depends only on shared libraries and `tcpdump`, no Zeek package. It enables the service on install and starts it only when `/etc/enigma-sensor/config.json` exists. It does not write a config; the installer
 does.
 
 ### Linux release zip
 
-Built in CI only. It holds `install-enigma-sensor.sh`, the `.deb`, `LICENSE`,
-`THIRD_PARTY_NOTICES`, and the bundled Zeek packages under `zeek/ubuntu-22.04/` and `zeek/ubuntu-24.04/`. Running
-`installer/install-enigma-sensor.sh` straight from a checkout does not find the bundle and falls back
-to the OpenSUSE repository; see
+Built in CI only. It holds `install-enigma-sensor.sh`, the `.deb`, `LICENSE` and
+`THIRD_PARTY_NOTICES`. It has no Zeek packages: Zeek is inside the `.deb`. See
 [installer/linux/zeek/README.md](installer/linux/zeek/README.md).
+
+### Linux binary archive
+
+`enigma-sensor-linux-amd64-<version>.tar.gz` holds `bin/enigma-sensor`, the bundled Zeek under
+`lib/enigma-sensor/zeek/`, `LICENSE` and `THIRD_PARTY_NOTICES`. Run the binary in place from the
+extracted tree: moving `bin/enigma-sensor` away from `lib/` leaves it without Zeek.
 
 ### License and third-party notices
 
@@ -209,7 +241,7 @@ scripts/third-party-notices/generate.sh
 
 The Go section is generated. The Zeek, Spicy, Windows Zeek runtime and NSSM sections are maintained by
 hand in `scripts/third-party-notices/`; each subdirectory's README says what to update when the
-bundled Zeek packages, the Windows Zeek runtime or `nssm.exe` change.
+vendored Linux Zeek package, the Windows Zeek runtime or `nssm.exe` change.
 
 ### Windows installer
 
@@ -221,7 +253,9 @@ See [installer/windows/README.md](installer/windows/README.md).
 docker build -t enigma-sensor .
 ```
 
-`.dockerignore` excludes `installer/` except the bundled Zeek packages, which the image installs.
+`.dockerignore` excludes `installer/` except `installer/linux/zeek/`. A build stage runs
+`stage-bundle.sh` on `ubuntu-22.04/` and the image copies the result to
+`/usr/local/lib/enigma-sensor/zeek`, the same path as the `.deb`. The image has no `/opt/zeek`.
 
 ---
 

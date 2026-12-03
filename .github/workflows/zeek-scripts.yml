@@ -1,0 +1,33 @@
+name: Zeek Scripts
+
+# Runs the embedded Zeek scripts (internal/processor/common/zeekscripts) in each supported Zeek
+# release and compares the logs with the golden fixtures in internal/records/testdata/json
+# (B1CF-2335). Zeek 9.0 rejected a script that 8.0 accepted, and customers found it first.
+# Add a release to the matrix when the sensor starts supporting it.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Zeek ${{ matrix.zeek }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        zeek: ['8.0.10', '9.0.1', '9.0.2']
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+    - name: Self-test the comparison
+      run: bash scripts/check-zeek-scripts.sh --self-test
+
+    - name: Run the scripts in zeek/zeek:${{ matrix.zeek }}
+      run: bash scripts/check-zeek-scripts.sh "zeek/zeek:${{ matrix.zeek }}"

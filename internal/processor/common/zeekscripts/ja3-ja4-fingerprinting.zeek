@@ -56,7 +56,7 @@ function calculate_ja3(c: connection, version: string, cipher_suites: vector of 
 }
 
 # Function to calculate JA4 fingerprint
-function calculate_ja4(c: connection, version: string, cipher_suites: vector of string, extensions: vector of string, user_agent: string &optional): string {
+function calculate_ja4(c: connection, version: string, cipher_suites: vector of string, extensions: vector of string, user_agent: string): string {
     # JA4 format: t{version}_{cipher_suites}_{extensions}_{user_agent_hash}
     local user_agent_hash = "0";
     if (user_agent != "") {

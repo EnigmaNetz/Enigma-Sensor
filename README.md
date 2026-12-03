@@ -87,22 +87,35 @@ before it.
 
 The installer:
 
-- installs `tcpdump` from the distribution repositories;
-- installs Zeek 8.0.10 from the packages bundled in the zip for the host's Ubuntu release (checked
-  against `SHA256SUMS`), so no third-party package repository is needed. If the bundle is missing or
-  fails to install, it falls back to the OpenSUSE Zeek repository;
-- installs the `enigma-sensor` package, a systemd service that starts at boot;
+- installs the `enigma-sensor` package with apt, a systemd service that starts at boot. The package
+  carries its own Zeek 8.0.10 at `/usr/local/lib/enigma-sensor/zeek` and depends only on `tcpdump`
+  and shared libraries from the distribution repositories, so no third-party package repository is
+  needed;
+- checks that the bundled Zeek reports version 8.0.10, and stops and disables the service and exits
+  non-zero if it does not;
+- never installs, removes or changes a system Zeek, its packages, apt holds or apt sources. If
+  `/opt/zeek` exists, the installer notes that it was left in place and is no longer used, and
+  lists any installed Zeek packages with the command to remove them. If the OpenSUSE Zeek apt
+  source is still configured, it says so, since that source can upgrade a system Zeek to a new
+  major version;
 - writes `/etc/enigma-sensor/config.json` if it does not already exist, readable only by root
   (mode 0600, also applied to an existing config), then restarts the service and checks that it is
   running; if it is not, it prints the service's last log lines and exits non-zero.
 
-Re-running the installer upgrades the sensor and keeps the existing config. If Zeek cannot be
-upgraded to 8.0.10, the sensor is still installed on the existing Zeek, but the installer prints a
-warning and exits 3.
+Re-running the installer upgrades the sensor and keeps the existing config. On a host an earlier
+release installed, the old `zeek-core` or `zeek-lts` packages stay installed. The sensor no longer
+depends on them, so `apt autoremove` may offer to remove them; whether to do so is your choice.
+
+The sensor runs only its bundled Zeek, found relative to its own binary, and never `/opt/zeek`. It
+points Zeek's script, plugin and Spicy module paths at the bundle, so a system Zeek cannot leak in.
+If the bundle is missing, the sensor logs an error and cannot process captures; reinstall the
+package. The log names the Zeek it uses:
+`[processor] Using Zeek /usr/local/lib/enigma-sensor/zeek/bin/zeek (Zeek root /usr/local/lib/enigma-sensor/zeek)`.
 
 | | Path |
 | --- | --- |
 | Binary | `/usr/local/bin/enigma-sensor` |
+| Bundled Zeek | `/usr/local/lib/enigma-sensor/zeek` |
 | Config | `/etc/enigma-sensor/config.json` |
 | Log | `/var/log/enigma-sensor/enigma-sensor.log` |
 | Captures | `/var/lib/enigma-sensor/captures` |
@@ -155,7 +168,8 @@ docker run -d \
 ```
 
 `--network=host` is required so the sensor sees the host's interfaces. The container runs as root so
-`tcpdump` can capture. The image is based on Ubuntu 24.04 and bundles the same Zeek 8.0.10 packages the Linux release installs on 24.04.
+`tcpdump` can capture. The image is based on Ubuntu 24.04 and carries the same bundled Zeek 8.0.10 as the
+Linux package, at the same path (`/usr/local/lib/enigma-sensor/zeek`). It has no `/opt/zeek`.
 
 The container builds its config from `config.example.json` plus environment variables:
 
@@ -177,7 +191,8 @@ docker logs -f enigma-sensor
 Download `enigma-sensor-macos-<version>.tar.gz` (amd64) from the release and extract the
 `enigma-sensor-darwin-<version>` binary. There is no installer:
 
-- install Zeek 8.0.x so that it is at `/opt/zeek/bin/zeek` (the path is fixed);
+- install Zeek 8.0.x so that it is at `/opt/zeek/bin/zeek` (the path is fixed; only Linux bundles
+  its own Zeek);
 - make sure `tcpdump` is available and run the sensor as root;
 - put `config.json` in the working directory (copy `config.example.json`).
 

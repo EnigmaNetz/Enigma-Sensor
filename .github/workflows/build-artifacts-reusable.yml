@@ -111,8 +111,10 @@ jobs:
           mkdir -p bin
           GOOS=linux GOARCH=amd64 go build -o bin/enigma-sensor-linux-amd64 ./cmd/enigma-sensor
 
+      # stage-bundle.sh runs the bundled zeek to check its version, so the runner needs
+      # the shared libraries it links against that the image may not have.
       - name: Install packaging dependencies
-        run: sudo apt-get update && sudo apt-get install -y dos2unix fakeroot
+        run: sudo apt-get update && sudo apt-get install -y dos2unix fakeroot libmaxminddb0 libzmq5 libkrb5-3
 
       - name: Build .deb package
         run: |
@@ -132,20 +134,27 @@ jobs:
           mkdir "$RELEASE_DIR"
           cp installer/install-enigma-sensor.sh "$RELEASE_DIR/"
           cp LICENSE THIRD_PARTY_NOTICES "$RELEASE_DIR/"
-          mkdir -p "$RELEASE_DIR/zeek"
-          cp -r installer/linux/zeek/ubuntu-22.04 installer/linux/zeek/ubuntu-24.04 "$RELEASE_DIR/zeek/"
-          cp bin/enigma-sensor_*.deb "$RELEASE_DIR/" || true
+          # The sensor package carries its own Zeek, so the zip holds no Zeek packages.
+          cp bin/enigma-sensor_*.deb "$RELEASE_DIR/"
           cd "$RELEASE_DIR"
           zip -r "../${RELEASE_DIR}.zip" .
           cd ..
 
-      # The bare binary ships in an archive so its license and notices travel with it.
+      # The bare binary ships in an archive so its license and notices travel with it. It
+      # also carries the bundled Zeek in the layout the sensor resolves relative to its own
+      # binary (bin/../lib/enigma-sensor/zeek), so the extracted tree runs as it is.
       - name: Package Linux binary
         if: inputs.upload_to_release
         run: |
+          TAR_ROOT=$(mktemp -d)
+          mkdir -p "$TAR_ROOT/bin"
+          cp bin/enigma-sensor-linux-amd64 "$TAR_ROOT/bin/enigma-sensor"
+          chmod 755 "$TAR_ROOT/bin/enigma-sensor"
+          bash installer/linux/zeek/stage-bundle.sh installer/linux/zeek/ubuntu-22.04 "$TAR_ROOT/lib/enigma-sensor/zeek"
+          cp LICENSE THIRD_PARTY_NOTICES "$TAR_ROOT/"
           tar -czf enigma-sensor-linux-amd64-${{ inputs.artifact_prefix }}.tar.gz \
-            -C bin enigma-sensor-linux-amd64 \
-            -C .. LICENSE THIRD_PARTY_NOTICES
+            --owner=0 --group=0 --numeric-owner \
+            -C "$TAR_ROOT" bin lib LICENSE THIRD_PARTY_NOTICES
 
       - name: Upload Linux Package Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

@@ -18,8 +18,8 @@ RULE='==========================================================================
 SUBRULE='--------------------------------------------------------------------------------'
 
 cd "$REPO_ROOT"
-# The Linux Zeek version comes from the bundled package name, so an upgrade cannot leave it stale.
-ZEEK_DEB="$(ls installer/linux/zeek/ubuntu-24.04/zeek-lts-core_*_amd64.deb)"
+# The Linux Zeek version comes from the vendored package name, so an upgrade cannot leave it stale.
+ZEEK_DEB="$(ls installer/linux/zeek/ubuntu-22.04/zeek-lts-core_*_amd64.deb)"
 ZEEK_VERSION="$(basename "$ZEEK_DEB" | sed -E 's/^zeek-lts-core_([0-9.]+)-.*/\1/')"
 MODCACHE="$(go env GOMODCACHE)"
 TMP="$(mktemp -d)"
@@ -78,7 +78,8 @@ grep -v '^$' "$TMP/rows" | sort -u > "$TMP/unique"
   echo "$RULE"
   echo 'PART 2: Zeek'
   echo
-  echo "Linux: the Zeek $ZEEK_VERSION packages in the release zip and the Docker image."
+  echo "Linux: the Zeek $ZEEK_VERSION runtime bundled in the sensor package, the Linux tarball and"
+  echo 'the Docker image.'
   echo 'Windows: the Zeek runtime installed with the sensor.'
   echo "$RULE"
   echo
@@ -94,15 +95,15 @@ grep -v '^$' "$TMP/rows" | sort -u > "$TMP/unique"
   echo
   cat "$SCRIPT_DIR/zeek/COPYING-3rdparty"
   echo
-  # The Linux packages' zeek binary has the Spicy runtime built in; see spicy/README.md.
+  # The bundled Linux zeek binary has the Spicy runtime built in; see spicy/README.md.
   echo "$SUBRULE"
-  echo 'Linux Zeek packages only: Spicy (LICENSE)'
+  echo 'Linux bundled Zeek only: Spicy (LICENSE)'
   echo "$SUBRULE"
   echo
   cat "$SCRIPT_DIR/spicy/LICENSE"
   echo
   echo "$SUBRULE"
-  echo 'Linux Zeek packages only: software bundled with Spicy (LICENSE.3rdparty)'
+  echo 'Linux bundled Zeek only: software bundled with Spicy (LICENSE.3rdparty)'
   echo "$SUBRULE"
   echo
   cat "$SCRIPT_DIR/spicy/LICENSE.3rdparty"

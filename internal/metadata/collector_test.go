@@ -1,11 +1,18 @@
 package metadata
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"EnigmaNetz/Enigma-Go-Sensor/internal/zeekruntime"
 )
 
 func TestGenerateMetadata(t *testing.T) {
@@ -145,4 +152,96 @@ func TestGetHostIPAddresses_RespectsMaxLimit(t *testing.T) {
 func TestMaxHostIPsConstant(t *testing.T) {
 	// Verify the constant is set to a reasonable value
 	assert.Equal(t, 10, maxHostIPs, "maxHostIPs should be 10")
+}
+
+// stubZeek replaces the resolve and run seams for one test and clears the
+// cached version before and after it.
+func stubZeek(t *testing.T, resolve func() (zeekruntime.Runtime, error), run func(zeekruntime.Runtime) ([]byte, error)) {
+	t.Helper()
+	oldResolve, oldRun := resolveZeek, zeekVersionOutput
+	resolveZeek, zeekVersionOutput = resolve, run
+	zeekVersionOnce, zeekVersion = sync.Once{}, ""
+	t.Cleanup(func() {
+		resolveZeek, zeekVersionOutput = oldResolve, oldRun
+		zeekVersionOnce, zeekVersion = sync.Once{}, ""
+	})
+}
+
+func TestGetZeekVersion_RunsZeekOncePerProcess(t *testing.T) {
+	runs := 0
+	stubZeek(t,
+		func() (zeekruntime.Runtime, error) { return bundled, nil },
+		func(zeekruntime.Runtime) ([]byte, error) {
+			runs++
+			return []byte("zeek version 8.0.10\n"), nil
+		})
+
+	for i := 0; i < 3; i++ {
+		assert.Equal(t, "8.0.10", getZeekVersion())
+	}
+	GenerateMetadata("Test-Network-06", "any")
+	assert.Equal(t, 1, runs, "zeek --version should run once, not once per batch")
+}
+
+var bundled = zeekruntime.Runtime{
+	Bin:  "/usr/local/lib/enigma-sensor/zeek/bin/zeek",
+	Root: "/usr/local/lib/enigma-sensor/zeek",
+	Env:  []string{"ZEEKPATH=.:/usr/local/lib/enigma-sensor/zeek/share/zeek"},
+}
+
+func TestGetZeekVersion_ParsesBundledVersion(t *testing.T) {
+	var ran zeekruntime.Runtime
+	stubZeek(t,
+		func() (zeekruntime.Runtime, error) { return bundled, nil },
+		func(rt zeekruntime.Runtime) ([]byte, error) {
+			ran = rt
+			return []byte("/usr/local/lib/enigma-sensor/zeek/bin/zeek version 8.0.10\n"), nil
+		})
+
+	assert.Equal(t, "8.0.10", getZeekVersion())
+	assert.Equal(t, bundled.Bin, ran.Bin)
+	assert.Equal(t, bundled.Env, ran.Env)
+
+	assert.Equal(t, "8.0.10", GenerateMetadata("Test-Network-04", "any")["zeek_version"])
+}
+
+func TestGetZeekVersion_ResolveError(t *testing.T) {
+	called := false
+	stubZeek(t,
+		func() (zeekruntime.Runtime, error) {
+			return zeekruntime.Runtime{}, errors.New("bundled Zeek not found")
+		},
+		func(zeekruntime.Runtime) ([]byte, error) { called = true; return nil, nil })
+
+	assert.Equal(t, "", getZeekVersion())
+	assert.False(t, called, "zeek must not run when it cannot be resolved")
+	_, ok := GenerateMetadata("Test-Network-05", "any")["zeek_version"]
+	assert.False(t, ok, "zeek_version should be absent when Zeek is missing")
+}
+
+func TestGetZeekVersion_RunError(t *testing.T) {
+	stubZeek(t,
+		func() (zeekruntime.Runtime, error) { return bundled, nil },
+		func(zeekruntime.Runtime) ([]byte, error) { return nil, errors.New("exec format error") })
+	assert.Equal(t, "", getZeekVersion())
+}
+
+func TestGetZeekVersion_BareVersion(t *testing.T) {
+	stubZeek(t,
+		func() (zeekruntime.Runtime, error) { return bundled, nil },
+		func(zeekruntime.Runtime) ([]byte, error) { return []byte("8.0.10\n"), nil })
+	assert.Equal(t, "8.0.10", getZeekVersion())
+}
+
+// runZeekVersion runs the binary with the runtime's environment.
+func TestRunZeekVersion_PassesEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script")
+	}
+	bin := filepath.Join(t.TempDir(), "zeek")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\necho \"zeek version $ZEEKPATH\"\n"), 0o755))
+
+	out, err := runZeekVersion(zeekruntime.Runtime{Bin: bin, Env: []string{"ZEEKPATH=from-runtime"}})
+	require.NoError(t, err)
+	assert.Equal(t, "zeek version from-runtime\n", string(out))
 }

@@ -4,6 +4,7 @@ package linux
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -30,6 +31,8 @@ type FS interface {
 
 type Cmd interface {
 	Run() error
+	SetStdout(w io.Writer)
+	SetStderr(w io.Writer)
 }
 
 // CmdRunner builds commands. A nil env runs the command with the sensor's
@@ -50,13 +53,16 @@ func (realFS) Rename(oldpath, newpath string) error         { return os.Rename(o
 
 type realCmd struct{ cmd *exec.Cmd }
 
-func (r *realCmd) Run() error { return r.cmd.Run() }
+func (r *realCmd) Run() error            { return r.cmd.Run() }
+func (r *realCmd) SetStdout(w io.Writer) { r.cmd.Stdout = w }
+func (r *realCmd) SetStderr(w io.Writer) { r.cmd.Stderr = w }
 
 type realCmdRunner struct{}
 
 func (realCmdRunner) Command(name string, env []string, arg ...string) Cmd {
 	cmd := exec.Command(name, arg...) //nolint:gosec // G204: callers pass the resolved Zeek path and built arguments
 	cmd.Env = env
+	cmd.WaitDelay = types.ZeekWaitDelay
 	return &realCmd{cmd: cmd}
 }
 
@@ -121,14 +127,12 @@ func (p *Processor) ProcessPCAP(pcapPath string, opts types.ProcessOptions) (typ
 
 	log.Printf("[processor] Running Zeek: %s %v", p.zeek.Bin, zeekArgs)
 	cmd := p.cmdRunner.Command(p.zeek.Bin, p.zeek.Env, zeekArgs...)
-	cmdStdout, ok := cmd.(*realCmd)
-	if ok {
-		cmdStdout.cmd.Stdout = os.Stdout
-		cmdStdout.cmd.Stderr = os.Stderr
-	}
+	stderrTail := types.NewTailBuffer(types.ZeekStderrTailBytes)
+	cmd.SetStdout(os.Stdout)
+	cmd.SetStderr(io.MultiWriter(os.Stderr, stderrTail))
 	if err := cmd.Run(); err != nil {
-		log.Printf("[processor] Zeek execution failed: %v", err)
-		return types.ProcessedData{}, fmt.Errorf("zeek failed: %w", err)
+		log.Printf("[processor] Zeek execution failed: %s", types.FormatZeekFailure(err, stderrTail))
+		return types.ProcessedData{}, types.ZeekFailureError(err, stderrTail)
 	}
 	log.Printf("[processor] Zeek execution completed successfully.")
 

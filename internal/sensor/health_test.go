@@ -217,8 +217,8 @@ func stubHeartbeat(t *testing.T, srv *heartbeattest.Server) {
 	t.Helper()
 	prev := newHeartbeat
 	conn := srv.Conn(t)
-	newHeartbeat = func(cfg *config.Config) (heartbeatRunner, error) {
-		return heartbeat.NewWithConn(cfg, conn, heartbeat.Options{FirstDelay: time.Millisecond, Interval: 20 * time.Millisecond}), nil
+	newHeartbeat = func(cfg *config.Config, onDiagnosticsRequest func(string)) (heartbeatRunner, error) {
+		return heartbeat.NewWithConn(cfg, conn, heartbeat.Options{FirstDelay: time.Millisecond, Interval: 20 * time.Millisecond, OnDiagnosticsRequest: onDiagnosticsRequest}), nil
 	}
 	t.Cleanup(func() { newHeartbeat = prev })
 }
@@ -275,7 +275,7 @@ func TestNewHeartbeat_SentWithUploadOff(t *testing.T) {
 	cfg.EnigmaAPI.Server = "api.example.test:443"
 	cfg.EnigmaAPI.APIKey = "test-key"
 	cfg.EnigmaAPI.Upload = false
-	hb, err := newHeartbeat(cfg)
+	hb, err := newHeartbeat(cfg, nil)
 	if err != nil {
 		t.Fatalf("newHeartbeat: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestNewHeartbeat_SentWithUploadOff(t *testing.T) {
 	}
 
 	cfg.EnigmaAPI.APIKey = ""
-	if hb, err := newHeartbeat(cfg); err != nil || hb != nil {
+	if hb, err := newHeartbeat(cfg, nil); err != nil || hb != nil {
 		t.Errorf("newHeartbeat without an API key = %v, %v; want nil, nil", hb, err)
 	}
 }

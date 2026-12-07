@@ -1,9 +1,11 @@
 // Package heartbeattest runs an in-process SensorHealth server for tests: it records every
-// heartbeat and answers with the responses a test queues.
+// heartbeat and diagnostics upload and answers with the responses a test queues.
 package heartbeattest
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -16,21 +18,33 @@ import (
 	"EnigmaNetz/Enigma-Go-Sensor/internal/api/health"
 )
 
-// Reply is one queued answer: an RPC error, or a response with StatusCode.
+// Reply is one queued answer: an RPC error, or a response with StatusCode. A heartbeat reply
+// with DiagnosticsRequestID asks for a diagnostics bundle.
 type Reply struct {
-	StatusCode int32
-	Message    string
-	Err        error
+	StatusCode           int32
+	Message              string
+	Err                  error
+	DiagnosticsRequestID string
 }
 
-// Server records heartbeats. With no reply queued it answers 200.
+// Upload is one UploadDiagnostics stream as the server received it.
+type Upload struct {
+	RequestID  string
+	APIKey     string
+	ChunkSizes []int // size of each data chunk, in order
+	Data       []byte
+}
+
+// Server records heartbeats and diagnostics uploads. With no reply queued it answers 200.
 type Server struct {
 	health.UnimplementedSensorHealthServer
-	mu       sync.Mutex
-	requests []*health.HeartbeatRequest
-	times    []time.Time
-	replies  []Reply
-	lis      *bufconn.Listener
+	mu            sync.Mutex
+	requests      []*health.HeartbeatRequest
+	times         []time.Time
+	replies       []Reply
+	uploads       []Upload
+	uploadReplies []Reply
+	lis           *bufconn.Listener
 }
 
 // Start runs a Server until the test ends.
@@ -64,6 +78,20 @@ func (s *Server) Queue(replies ...Reply) {
 	s.replies = append(s.replies, replies...)
 }
 
+// QueueUpload adds diagnostics upload replies, answered in order.
+func (s *Server) QueueUpload(replies ...Reply) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uploadReplies = append(s.uploadReplies, replies...)
+}
+
+// Uploads returns the diagnostics uploads received so far, failed ones included.
+func (s *Server) Uploads() []Upload {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Upload(nil), s.uploads...)
+}
+
 // Requests returns the heartbeats received so far.
 func (s *Server) Requests() []*health.HeartbeatRequest {
 	s.mu.Lock()
@@ -92,5 +120,46 @@ func (s *Server) Heartbeat(_ context.Context, req *health.HeartbeatRequest) (*he
 	if reply.Err != nil {
 		return nil, reply.Err
 	}
-	return &health.HeartbeatResponse{Status: "status", StatusCode: reply.StatusCode, Message: reply.Message}, nil
+	resp := &health.HeartbeatResponse{Status: "status", StatusCode: reply.StatusCode, Message: reply.Message}
+	if reply.DiagnosticsRequestID != "" {
+		resp.DiagnosticsRequest = &health.DiagnosticsRequest{RequestId: reply.DiagnosticsRequestID}
+	}
+	return resp, nil
+}
+
+// UploadDiagnostics implements health.SensorHealthServer: it reads the whole stream, records it,
+// then answers with the next queued upload reply.
+func (s *Server) UploadDiagnostics(stream health.SensorHealth_UploadDiagnosticsServer) error {
+	var up Upload
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if h := chunk.GetHeader(); h != nil {
+			up.RequestID, up.APIKey = h.GetRequestId(), h.GetApiKey()
+			continue
+		}
+		up.ChunkSizes = append(up.ChunkSizes, len(chunk.GetData()))
+		up.Data = append(up.Data, chunk.GetData()...)
+	}
+	s.mu.Lock()
+	s.uploads = append(s.uploads, up)
+	reply := Reply{StatusCode: 200, Message: "Diagnostics bundle stored"}
+	if len(s.uploadReplies) > 0 {
+		reply = s.uploadReplies[0]
+		s.uploadReplies = s.uploadReplies[1:]
+	}
+	s.mu.Unlock()
+	if reply.Err != nil {
+		return reply.Err
+	}
+	status := "success"
+	if reply.StatusCode != 200 {
+		status = "error"
+	}
+	return stream.SendAndClose(&health.UploadDiagnosticsResponse{Status: status, StatusCode: reply.StatusCode, Message: reply.Message})
 }

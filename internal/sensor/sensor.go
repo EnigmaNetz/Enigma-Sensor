@@ -17,6 +17,7 @@ import (
 	"EnigmaNetz/Enigma-Go-Sensor/config"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/api"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/capture/common"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/diagnostics"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/flowlogs"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/flowlogs/lbrules"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/healthcount"
@@ -58,12 +59,13 @@ type heartbeatRunner interface {
 }
 
 // newHeartbeat builds the heartbeat sender; tests replace it. It returns nil when the API server
-// or key is not set. Heartbeats do not need enigma_api.upload.
-var newHeartbeat = func(cfg *config.Config) (heartbeatRunner, error) {
+// or key is not set. Heartbeats do not need enigma_api.upload. onDiagnosticsRequest receives
+// the ID of each diagnostics bundle a heartbeat response asks for; it does not block.
+var newHeartbeat = func(cfg *config.Config, onDiagnosticsRequest func(requestID string)) (heartbeatRunner, error) {
 	if !heartbeat.Enabled(cfg) {
 		return nil, nil
 	}
-	s, err := heartbeat.New(cfg, heartbeat.Options{})
+	s, err := heartbeat.New(cfg, heartbeat.Options{OnDiagnosticsRequest: onDiagnosticsRequest})
 	if err != nil {
 		return nil, err
 	}
@@ -404,13 +406,6 @@ func RunSensor(ctx context.Context, cfg *config.Config, capturer Capturer, proce
 		}
 	}
 
-	// A heartbeat that cannot be set up (an unreadable CA certificate) does not stop the sensor
-	hb, err := newHeartbeat(cfg)
-	if err != nil {
-		log.Printf("[heartbeat] Heartbeats are off: %v", err)
-		hb = nil
-	}
-
 	outputDir := cfg.Capture.OutputDir
 	window := time.Duration(cfg.Capture.WindowSeconds) * time.Second
 	loop := cfg.Capture.Loop
@@ -544,11 +539,52 @@ func RunSensor(ctx context.Context, cfg *config.Config, capturer Capturer, proce
 		}()
 	}
 
+	// Diagnostics requests arrive through the heartbeat; the handler has its own connection, and
+	// a 410 to its upload stops the sensor as the heartbeat's does (B1CF-2344)
+	var diag *diagnostics.Handler
+	if heartbeat.Enabled(cfg) {
+		d, err := diagnostics.New(cfg, diagnostics.Options{OnAPIGone: func(error) {
+			log.Printf("[diagnostics] Received 410 Gone from API: the API key is invalid or revoked. Stopping the sensor; update enigma_api.api_key and start the service again.")
+			triggerShutdown()
+		}})
+		if err != nil {
+			log.Printf("[diagnostics] Remote diagnostics requests are off: %v", err)
+		} else {
+			diag = d
+		}
+	}
+	onDiagnosticsRequest := func(requestID string) {
+		if diag != nil {
+			diag.Handle(watchCtx, requestID)
+		}
+	}
+
+	// A heartbeat that cannot be set up (an unreadable CA certificate) does not stop the sensor
+	hb, err := newHeartbeat(cfg, onDiagnosticsRequest)
+	if err != nil {
+		log.Printf("[heartbeat] Heartbeats are off: %v", err)
+		hb = nil
+	}
+
+	if hb == nil && diag != nil {
+		// No heartbeat, so no request can arrive
+		_ = diag.Close()
+		diag = nil
+	}
+
 	// Send heartbeats on their own goroutine; a 410 stops the sensor as an upload 410 does
 	if hb != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Diagnostics requests come only from hb.Run, so once it returns none can start; the
+			// one in progress stops when watchCtx is cancelled at shutdown
+			defer func() {
+				if diag != nil {
+					diag.Wait()
+					_ = diag.Close()
+				}
+			}()
 			if err := hb.Run(watchCtx); err != nil {
 				if errors.Is(err, api.ErrAPIGone) {
 					log.Printf("[heartbeat] Received 410 Gone from API: the API key is invalid or revoked. Stopping the sensor; update enigma_api.api_key and start the service again.")

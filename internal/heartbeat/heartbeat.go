@@ -46,6 +46,11 @@ type Options struct {
 	FirstDelay time.Duration
 	Interval   time.Duration
 	Timeout    time.Duration
+	// OnDiagnosticsRequest, when set, is called with the request ID of an accepted (200)
+	// heartbeat whose response asks for a diagnostics bundle (B1CF-2344). The Publisher repeats
+	// the request until it is served, so it can be called with the same ID on many heartbeats.
+	// It must not block: it runs on the heartbeat goroutine.
+	OnDiagnosticsRequest func(requestID string)
 }
 
 // Sender sends heartbeats until its context ends.
@@ -143,6 +148,9 @@ func (s *Sender) Send(ctx context.Context) error {
 		if !s.accepted {
 			s.accepted = true
 			log.Printf("[heartbeat] Heartbeat accepted; sending one every %v", s.opts.Interval)
+		}
+		if id := resp.GetDiagnosticsRequest().GetRequestId(); id != "" && s.opts.OnDiagnosticsRequest != nil {
+			s.opts.OnDiagnosticsRequest(id)
 		}
 		return nil
 	case 410:

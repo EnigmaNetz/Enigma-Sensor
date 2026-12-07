@@ -279,6 +279,14 @@ func (h *Handler) send(ctx context.Context, requestID, path string) error {
 	if err != nil {
 		return fmt.Errorf("gRPC call failed: %w", err)
 	}
+	return responseError(resp)
+}
+
+// responseError classifies the Publisher's answer body: nil on 200, otherwise an error
+// finalReason can tell apart. The Publisher answers 410/503/400 right after the header
+// without reading the data chunks (Enigma-Publisher src/services/sensor-diagnostics.ts,
+// B1CF-2343), so this runs on both the CloseAndRecv path and the early-EOF path.
+func responseError(resp *health.UploadDiagnosticsResponse) error {
 	switch code := resp.GetStatusCode(); code {
 	case 200:
 		return nil
@@ -291,12 +299,15 @@ func (h *Handler) send(ctx context.Context, requestID, path string) error {
 	}
 }
 
-// streamError returns the server's status when Send failed because the stream ended (io.EOF).
+// streamError returns the server's answer when Send failed because the stream ended (io.EOF):
+// the server may have replied early, so the body or status is recovered with CloseAndRecv.
 func streamError(stream grpc.ClientStreamingClient[health.DiagnosticsChunk, health.UploadDiagnosticsResponse], sendErr error) error {
 	if errors.Is(sendErr, io.EOF) {
-		if _, err := stream.CloseAndRecv(); err != nil {
+		resp, err := stream.CloseAndRecv()
+		if err != nil {
 			return fmt.Errorf("gRPC call failed: %w", err)
 		}
+		return responseError(resp)
 	}
 	return fmt.Errorf("gRPC send failed: %w", sendErr)
 }

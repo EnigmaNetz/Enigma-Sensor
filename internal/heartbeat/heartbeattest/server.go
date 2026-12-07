@@ -25,6 +25,10 @@ type Reply struct {
 	Message              string
 	Err                  error
 	DiagnosticsRequestID string
+	// AnswerAfterHeader (upload replies only) answers as soon as the header arrives, without
+	// reading the data chunks, as the real Publisher does for 410/503/400
+	// (Enigma-Publisher src/services/sensor-diagnostics.ts receiveUpload, B1CF-2343).
+	AnswerAfterHeader bool
 }
 
 // Upload is one UploadDiagnostics stream as the server received it.
@@ -141,6 +145,18 @@ func (s *Server) UploadDiagnostics(stream health.SensorHealth_UploadDiagnosticsS
 		}
 		if h := chunk.GetHeader(); h != nil {
 			up.RequestID, up.APIKey = h.GetRequestId(), h.GetApiKey()
+			s.mu.Lock()
+			early := len(s.uploadReplies) > 0 && s.uploadReplies[0].AnswerAfterHeader
+			var reply Reply
+			if early {
+				reply = s.uploadReplies[0]
+				s.uploadReplies = s.uploadReplies[1:]
+				s.uploads = append(s.uploads, up)
+			}
+			s.mu.Unlock()
+			if early {
+				return answer(stream, reply)
+			}
 			continue
 		}
 		up.ChunkSizes = append(up.ChunkSizes, len(chunk.GetData()))
@@ -154,6 +170,10 @@ func (s *Server) UploadDiagnostics(stream health.SensorHealth_UploadDiagnosticsS
 		s.uploadReplies = s.uploadReplies[1:]
 	}
 	s.mu.Unlock()
+	return answer(stream, reply)
+}
+
+func answer(stream health.SensorHealth_UploadDiagnosticsServer, reply Reply) error {
 	if reply.Err != nil {
 		return reply.Err
 	}

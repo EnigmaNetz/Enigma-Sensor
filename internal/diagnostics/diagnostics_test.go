@@ -420,6 +420,78 @@ func TestFinal_410CallsOnAPIGone(t *testing.T) {
 	}
 }
 
+// The Publisher answers 410/400/503 right after the header without reading the data chunks
+// (B1CF-2343). With a bundle larger than the HTTP/2 flow-control window the client's Send
+// fails with io.EOF or the stream ends first; either way the body must be classified.
+const earlyBundleBytes = 8 << 20
+
+func TestFinal_Early410AfterHeaderCallsOnAPIGone(t *testing.T) {
+	captureLog(t)
+	r := newRig(t, true, earlyBundleBytes)
+	r.srv.QueueUpload(heartbeattest.Reply{StatusCode: 410, Message: "Invalid API key", AnswerAfterHeader: true})
+	before := diagCount()
+
+	r.handle(context.Background(), "req-early-410")
+
+	if n := len(r.srv.Uploads()); n != 1 {
+		t.Errorf("got %d attempts, want 1", n)
+	}
+	if w := r.sleep.Waits(); len(w) != 0 {
+		t.Errorf("slept %v before a final answer", w)
+	}
+	if d := diagCount() - before; d != 1 {
+		t.Errorf("diagnostics count +%d, want 1", d)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.gone) != 1 || !errors.Is(r.gone[0], api.ErrAPIGone) {
+		t.Errorf("OnAPIGone got %v, want one error wrapping api.ErrAPIGone", r.gone)
+	}
+}
+
+func TestFinal_Early400AfterHeaderNotRetried(t *testing.T) {
+	captureLog(t)
+	r := newRig(t, true, earlyBundleBytes)
+	r.srv.QueueUpload(heartbeattest.Reply{StatusCode: 400, Message: "Invalid request", AnswerAfterHeader: true})
+	before := diagCount()
+
+	r.handle(context.Background(), "req-early-400")
+
+	if n := len(r.srv.Uploads()); n != 1 {
+		t.Errorf("got %d attempts, want 1", n)
+	}
+	if w := r.sleep.Waits(); len(w) != 0 {
+		t.Errorf("slept %v before a final answer", w)
+	}
+	if d := diagCount() - before; d != 1 {
+		t.Errorf("diagnostics count +%d, want 1", d)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.gone) != 0 {
+		t.Errorf("OnAPIGone called for a 400: %v", r.gone)
+	}
+}
+
+func TestRetry_Early503IsRetried(t *testing.T) {
+	captureLog(t)
+	r := newRig(t, true, earlyBundleBytes)
+	r.srv.QueueUpload(heartbeattest.Reply{StatusCode: 503, Message: "Unable to verify API key", AnswerAfterHeader: true})
+	before := diagCount()
+
+	r.handle(context.Background(), "req-early-503")
+
+	if n := len(r.srv.Uploads()); n != 2 {
+		t.Errorf("got %d attempts, want 2", n)
+	}
+	if want := []time.Duration{30 * time.Second}; !reflect.DeepEqual(r.sleep.Waits(), want) {
+		t.Errorf("waits = %v, want %v", r.sleep.Waits(), want)
+	}
+	if d := diagCount() - before; d != 1 {
+		t.Errorf("diagnostics count +%d, want 1", d)
+	}
+}
+
 // Liveness: a 200 on the first attempt is neither retried nor counted.
 func TestFinal_SuccessFirstAttempt(t *testing.T) {
 	captureLog(t)

@@ -19,6 +19,8 @@ import (
 	"EnigmaNetz/Enigma-Go-Sensor/internal/capture/common"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/flowlogs"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/flowlogs/lbrules"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/healthcount"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/heartbeat"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/pcapingest"
 	types "EnigmaNetz/Enigma-Go-Sensor/internal/processor/common"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/processor/common/zeekscripts"
@@ -48,6 +50,24 @@ type Uploader interface {
 // flowLogRunner runs the Azure flow log poller until its context ends.
 type flowLogRunner interface {
 	Run(ctx context.Context) error
+}
+
+// heartbeatRunner sends heartbeats until its context ends.
+type heartbeatRunner interface {
+	Run(ctx context.Context) error
+}
+
+// newHeartbeat builds the heartbeat sender; tests replace it. It returns nil when the API server
+// or key is not set. Heartbeats do not need enigma_api.upload.
+var newHeartbeat = func(cfg *config.Config) (heartbeatRunner, error) {
+	if !heartbeat.Enabled(cfg) {
+		return nil, nil
+	}
+	s, err := heartbeat.New(cfg, heartbeat.Options{})
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // idleInterval is how often a sensor with capture off wakes to clean up old output.
@@ -370,6 +390,11 @@ func RunSensor(ctx context.Context, cfg *config.Config, capturer Capturer, proce
 		}
 	}
 
+	// Count Zeek failures for the heartbeat, for capture windows and ingested files alike
+	if processor != nil {
+		processor = countingProcessor{inner: processor}
+	}
+
 	// Build the flow log poller before anything starts, so a failure here leaves nothing running
 	var poller flowLogRunner
 	if cfg.AzureFlowLogs.Enabled {
@@ -377,6 +402,13 @@ func RunSensor(ctx context.Context, cfg *config.Config, capturer Capturer, proce
 		if poller, err = newFlowLogPoller(cfg, uploader); err != nil {
 			return fmt.Errorf("azure flow logs: %w", err)
 		}
+	}
+
+	// A heartbeat that cannot be set up (an unreadable CA certificate) does not stop the sensor
+	hb, err := newHeartbeat(cfg)
+	if err != nil {
+		log.Printf("[heartbeat] Heartbeats are off: %v", err)
+		hb = nil
 	}
 
 	outputDir := cfg.Capture.OutputDir
@@ -512,6 +544,21 @@ func RunSensor(ctx context.Context, cfg *config.Config, capturer Capturer, proce
 		}()
 	}
 
+	// Send heartbeats on their own goroutine; a 410 stops the sensor as an upload 410 does
+	if hb != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := hb.Run(watchCtx); err != nil {
+				if errors.Is(err, api.ErrAPIGone) {
+					log.Printf("[heartbeat] Received 410 Gone from API: the API key is invalid or revoked. Stopping the sensor; update enigma_api.api_key and start the service again.")
+					triggerShutdown()
+				}
+				log.Printf("[heartbeat] Heartbeat stopped: %v", err)
+			}
+		}()
+	}
+
 	// Optionally handle Ctrl+C for graceful shutdown
 	doSignals := !disableSignals
 	var sigCh chan os.Signal
@@ -638,10 +685,16 @@ func RunSensor(ctx context.Context, cfg *config.Config, capturer Capturer, proce
 		log.Printf("Starting capture iteration at %s", timestamp)
 		pcapPath, err := capturer.Capture(ctx, capCfg)
 		if err != nil {
+			if ctx.Err() == nil {
+				healthcount.Inc(healthcount.Capture)
+			}
 			closeQueue()
 			return err
 		}
 		log.Printf("Captured file: %s", pcapPath)
+		if pcapHasPacket(pcapPath) {
+			healthcount.MarkTraffic()
+		}
 		select {
 		case pcapQueue <- pcapPath:
 			log.Printf("Enqueued PCAP for processing: %s", pcapPath)

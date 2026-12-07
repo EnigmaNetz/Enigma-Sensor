@@ -22,6 +22,7 @@ import (
 
 	"EnigmaNetz/Enigma-Go-Sensor/internal/api/ingest"
 	pb "EnigmaNetz/Enigma-Go-Sensor/internal/api/publish"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/healthcount"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/metadata"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/records"
 )
@@ -138,8 +139,10 @@ type BufferSettings struct {
 	MinFreeMB int64
 }
 
-// NewLogUploader creates a new log uploader instance
-func NewLogUploader(serverAddr string, apiKey string, networkID string, captureInterface string, maxPayloadSizeMB int64, buffer BufferSettings, caCertFile string) (*LogUploader, error) {
+// Dial opens a gRPC client connection to the Enigma API at serverAddr over TLS, trusting the
+// system roots or, when caCertFile is set, that PEM CA certificate (on-prem). Uploads and the
+// heartbeat each use one. It does not connect until the first RPC.
+func Dial(serverAddr string, caCertFile string) (*grpc.ClientConn, error) {
 	var opts []grpc.DialOption
 
 	host := serverAddr
@@ -174,6 +177,15 @@ func NewLogUploader(serverAddr string, apiKey string, networkID string, captureI
 	conn, err := grpc.NewClient(serverAddr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create gRPC client: %w", err)
+	}
+	return conn, nil
+}
+
+// NewLogUploader creates a new log uploader instance
+func NewLogUploader(serverAddr string, apiKey string, networkID string, captureInterface string, maxPayloadSizeMB int64, buffer BufferSettings, caCertFile string) (*LogUploader, error) {
+	conn, err := Dial(serverAddr, caCertFile)
+	if err != nil {
+		return nil, err
 	}
 
 	return &LogUploader{
@@ -407,6 +419,7 @@ func (u *LogUploader) sendRecords(ctx context.Context, req *ingest.UploadRecords
 	req.ApiKey = u.apiKey
 	_, statusCode, message, err := u.client.uploadRecords(rpcCtx, req)
 	req.ApiKey = ""
+	countUploadFailure(ctx, statusCode, err)
 	if err != nil {
 		// An un-upgraded Publisher (on-prem in particular) has no uploadRecords. Say so plainly:
 		// the batches are buffered and would otherwise age out without an obvious cause.
@@ -416,6 +429,18 @@ func (u *LogUploader) sendRecords(ctx context.Context, req *ingest.UploadRecords
 		return fmt.Errorf("gRPC call failed: %w", err)
 	}
 	return statusError(statusCode, message)
+}
+
+// countUploadFailure counts a failed upload attempt (an RPC error or a non-200 response) for the
+// heartbeat. An attempt cut short because the sensor is shutting down (ctx cancelled) is not a
+// failure.
+func countUploadFailure(ctx context.Context, statusCode int32, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil || statusCode != 200 {
+		healthcount.Inc(healthcount.Upload)
+	}
 }
 
 // statusError maps the statusCode in a Publisher response to an error.
@@ -441,6 +466,7 @@ func (u *LogUploader) uploadLegacy(ctx context.Context, data []byte) error {
 	defer cancel()
 
 	_, statusCode, message, err := u.client.uploadExcelMethod(rpcCtx, data, u.apiKey, metadataMap)
+	countUploadFailure(ctx, statusCode, err)
 	if err != nil {
 		return fmt.Errorf("gRPC call failed: %w", err)
 	}
@@ -456,6 +482,7 @@ func (u *LogUploader) bufferRecords(req *ingest.UploadRecordsRequest) error {
 	req.ApiKey = ""
 	data, err := proto.Marshal(req)
 	if err != nil {
+		healthcount.Inc(healthcount.Buffer)
 		return fmt.Errorf("failed to encode buffered request: %w", err)
 	}
 	return u.bufferSave(data, bufferRecordsExt)
@@ -465,10 +492,15 @@ func (u *LogUploader) bufferRecords(req *ingest.UploadRecordsRequest) error {
 // flushed first and with ext marking its format. It first drops the oldest buffered payloads
 // as needed to stay under the size cap and free-space floor, and writes nothing if the payload
 // still does not fit.
-func (u *LogUploader) bufferSave(data []byte, ext string) error {
+func (u *LogUploader) bufferSave(data []byte, ext string) (retErr error) {
 	if u.bufferDir == "" {
 		return nil
 	}
+	defer func() {
+		if retErr != nil {
+			healthcount.Inc(healthcount.Buffer)
+		}
+	}()
 	u.bufferMu.Lock()
 	defer u.bufferMu.Unlock()
 	if err := os.MkdirAll(u.bufferDir, 0o750); err != nil {
@@ -501,6 +533,7 @@ func (u *LogUploader) sendBuffered(ctx context.Context, name string, data []byte
 	if strings.HasSuffix(name, bufferRecordsExt) {
 		var req ingest.UploadRecordsRequest
 		if err := proto.Unmarshal(data, &req); err != nil {
+			healthcount.Inc(healthcount.Buffer)
 			return fmt.Errorf("%w: unreadable buffered request: %v", errUploadRefused, err)
 		}
 		return u.sendRecords(ctx, &req)
@@ -530,6 +563,7 @@ func (u *LogUploader) flushBuffer(ctx context.Context) error {
 		if os.IsNotExist(err) {
 			return nil
 		}
+		healthcount.Inc(healthcount.Buffer)
 		return err
 	}
 	now := time.Now()
@@ -565,6 +599,7 @@ func (u *LogUploader) flushBuffer(ctx context.Context) error {
 		// Try upload
 		data, readErr := os.ReadFile(filepath.Clean(full))
 		if readErr != nil {
+			healthcount.Inc(healthcount.Buffer)
 			// If unreadable, remove to avoid blocking
 			_ = os.Remove(full)
 			continue

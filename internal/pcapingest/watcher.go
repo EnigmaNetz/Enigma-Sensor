@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"EnigmaNetz/Enigma-Go-Sensor/internal/api"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/healthcount"
 	types "EnigmaNetz/Enigma-Go-Sensor/internal/processor/common"
 )
 
@@ -172,6 +173,8 @@ func (w *Watcher) processFile(ctx context.Context, srcPath, processingDir, proce
 		return fmt.Errorf("failed to move %s to processing: %w", fileName, err)
 	}
 
+	// A file picked up for processing is traffic for the heartbeat
+	healthcount.MarkTraffic()
 	log.Printf("[pcap-ingest] Processing %s", fileName)
 
 	result, err := w.processor.ProcessPCAP(procPath, types.ProcessOptions{

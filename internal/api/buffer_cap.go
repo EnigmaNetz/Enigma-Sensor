@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -17,7 +18,28 @@ type bufferedFile struct {
 // oldest first, with their total size. Names lead with their write time and os.ReadDir sorts by
 // name, so this is age order, as in flushBuffer.
 func (u *LogUploader) bufferedPayloads() ([]bufferedFile, int64, error) {
-	entries, err := os.ReadDir(u.bufferDir)
+	return listBufferedPayloads(u.bufferDir)
+}
+
+// BufferStats returns how many payloads wait in the buffer directory dir and their total size,
+// for the heartbeat. An empty dir, or one that does not exist yet, holds nothing.
+func BufferStats(dir string) (files int, bytes int64, err error) {
+	if dir == "" {
+		return 0, 0, nil
+	}
+	list, total, err := listBufferedPayloads(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	return len(list), total, nil
+}
+
+// listBufferedPayloads lists the buffered payloads in dir, oldest first, with their total size.
+func listBufferedPayloads(dir string) ([]bufferedFile, int64, error) {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to read buffer dir: %w", err)
 	}
@@ -31,7 +53,7 @@ func (u *LogUploader) bufferedPayloads() ([]bufferedFile, int64, error) {
 		if err != nil {
 			continue
 		}
-		files = append(files, bufferedFile{path: filepath.Join(u.bufferDir, e.Name()), size: info.Size()})
+		files = append(files, bufferedFile{path: filepath.Join(dir, e.Name()), size: info.Size()})
 		total += info.Size()
 	}
 	return files, total, nil

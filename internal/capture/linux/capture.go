@@ -15,6 +15,7 @@ import (
 
 	"EnigmaNetz/Enigma-Go-Sensor/config"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/capture/common"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/healthcount"
 )
 
 type LinuxCapturer struct {
@@ -214,6 +215,12 @@ func (c *LinuxCapturer) runMultiInterfaceCapture(ctx context.Context, interfaces
 		}
 		if len(outputFiles) == 0 {
 			return "", fmt.Errorf("all interface captures failed: %d errors", len(captureErrors))
+		}
+		// The capture goes on with the other interfaces, so RunSensor never sees these: count
+		// each failed interface for the heartbeat here. When every interface failed, RunSensor
+		// counts the capture error once.
+		for range captureErrors {
+			healthcount.Inc(healthcount.Capture)
 		}
 	}
 

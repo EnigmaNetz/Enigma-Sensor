@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"EnigmaNetz/Enigma-Go-Sensor/internal/api"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/healthcount"
 	types "EnigmaNetz/Enigma-Go-Sensor/internal/processor/common"
 )
 
@@ -330,6 +331,10 @@ func (p *Poller) Poll(ctx context.Context) (res PollResult, err error) {
 		}
 	}
 
+	// A flow-log record read is traffic for the heartbeat
+	if len(recs) > 0 {
+		healthcount.MarkTraffic()
+	}
 	s := conv.Stats
 	if len(recs) > 0 || s.Records > 0 {
 		log.Printf("[flowlogs] Read %d record(s) from %d blob(s): %d conn record(s), %d duplicate, %d health probe, %d IPv6, %d other-protocol, %d denied-from-outside tuple(s) dropped, %d open connection(s)",

@@ -33,8 +33,9 @@ const (
 	MaxBundleBytes = 100 * 1024 * 1024
 	// ChunkBytes is the size of each data chunk; the last one may be shorter.
 	ChunkBytes = 1024 * 1024
-	// DefaultAttemptTimeout bounds one upload attempt.
-	DefaultAttemptTimeout = 15 * time.Minute
+	// DefaultAttemptTimeout bounds one upload attempt. Like the records upload, it is under
+	// Cloud Run's 300 s request timeout so the client's deadline, not the server's, fires.
+	DefaultAttemptTimeout = 4*time.Minute + 30*time.Second
 )
 
 // DefaultRetryWaits are the waits before each retry of a failed upload: 4 attempts at most.

@@ -266,16 +266,34 @@ func TestConfigJSON_Allowlist(t *testing.T) {
 	}
 	got := map[string]any{}
 	flatten(decoded, "", got)
+
+	// The Epic's allowlist is pinned here, not read from sentConfigKeys, so sending any other
+	// key fails until this list is edited too.
 	want := map[string]any{}
-	for _, k := range sentConfigKeys {
+	for _, k := range epicAllowlist {
 		want[k] = all[k]
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("config JSON =\n%v\nwant exactly the allowlist\n%v", got, want)
+		t.Errorf("config JSON =\n%v\nwant exactly the Epic's allowlist\n%v", got, want)
 	}
+	if a, b := sortedCopy(sentConfigKeys), sortedCopy(epicAllowlist); !reflect.DeepEqual(a, b) {
+		t.Errorf("sentConfigKeys = %v, want the Epic's allowlist %v", a, b)
+	}
+
+	// No never-sent value may appear under any name: strings anywhere in the JSON, numbers as
+	// any sent value. (Bools have no unique marker; the exact key check above covers them.)
 	for _, k := range neverSentConfigKeys {
-		if s, ok := all[k].(string); ok && strings.Contains(js, s) {
-			t.Errorf("config JSON carries %s", k)
+		switch v := all[k].(type) {
+		case string:
+			if strings.Contains(js, v) {
+				t.Errorf("config JSON carries %s", k)
+			}
+		case float64:
+			for sk, sv := range got {
+				if sv == v {
+					t.Errorf("config JSON carries %s as %s", k, sk)
+				}
+			}
 		}
 	}
 
@@ -287,6 +305,65 @@ func TestConfigJSON_Allowlist(t *testing.T) {
 	}
 	if !strings.Contains(js, `"retention_hours":null`) {
 		t.Errorf("unset retention_hours not sent as null: %s", js)
+	}
+}
+
+// epicAllowlist is the Epic B1CF-2337 list of config settings a heartbeat may carry.
+var epicAllowlist = []string{
+	"network_id",
+	"logging.max_size_mb",
+	"logging.log_retention_days",
+	"logging.max_backups",
+	"capture.window_seconds",
+	"capture.loop",
+	"capture.interface",
+	"capture.retention_hours",
+	"enigma_api.upload",
+	"buffering.max_age_hours",
+	"zeek.sampling_percentage",
+	"pcap_ingest.enabled",
+	"pcap_ingest.poll_interval_seconds",
+	"pcap_ingest.file_stable_seconds",
+	"azure_flow_logs.enabled",
+	"azure_flow_logs.poll_interval_seconds",
+	"diagnostics.allow_remote_request",
+}
+
+func sortedCopy(s []string) []string {
+	c := append([]string(nil), s...)
+	sort.Strings(c)
+	return c
+}
+
+// TestConfigJSON_RealisticSecretsNeverSent sets the sensitive settings to realistic values and
+// checks none of them reaches the config JSON.
+func TestConfigJSON_RealisticSecretsNeverSent(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.EnigmaAPI.APIKey = "ek_live_3f9a7c21d84b"
+	cfg.EnigmaAPI.Server = "api.example.test:443"
+	cfg.EnigmaAPI.CACertFile = "/etc/enigma/ca.pem"
+	cfg.Logging.File = "/var/log/enigma/sensor.log"
+	cfg.Capture.OutputDir = "/var/lib/enigma/captures"
+	cfg.Buffering.Dir = "/var/lib/enigma/buffer"
+	cfg.Zeek.Path = "/opt/zeek/bin/zeek"
+	cfg.Zeek.ExcludedSubnets = "10.20.0.0/16,192.168.77.0/24"
+	cfg.PcapIngest.WatchDir = "/srv/pcap-drop"
+	cfg.AzureFlowLogs.StorageAccount = "contosoflowlogs"
+	cfg.AzureFlowLogs.Container = "insights-logs-flowlogflowevent"
+	cfg.AzureFlowLogs.BlobEndpoint = "https://contosoflowlogs.blob.core.windows.net"
+	cfg.AzureFlowLogs.ManagedIdentityClientID = "6c1d2e3f-0000-4a5b-9c8d-112233445566"
+	cfg.AzureFlowLogs.VNetCIDRs = "172.31.0.0/16"
+	cfg.AzureFlowLogs.StateFile = "/var/lib/enigma/flowlogs.state"
+	js, err := ConfigJSON(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"ek_live_3f9a7c21d84b", "api.example.test", "/etc/enigma", "/var/log/enigma",
+		"/var/lib/enigma", "/opt/zeek", "10.20.0.0", "192.168.77.0", "/srv/pcap-drop", "contosoflowlogs",
+		"insights-logs", "6c1d2e3f", "172.31.0.0"} {
+		if strings.Contains(js, v) {
+			t.Errorf("config JSON carries %q: %s", v, js)
+		}
 	}
 }
 

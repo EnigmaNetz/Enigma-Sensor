@@ -267,3 +267,30 @@ func TestRunSensor_HeartbeatAPIGoneStopsTheSensor(t *testing.T) {
 		t.Error("RunSensor ran on to its deadline after the heartbeat's 410")
 	}
 }
+
+// Heartbeats need the API server and key, not enigma_api.upload: a sensor that only reports
+// health (upload off) still sends them.
+func TestNewHeartbeat_SentWithUploadOff(t *testing.T) {
+	cfg := healthConfig(t, false)
+	cfg.EnigmaAPI.Server = "api.example.test:443"
+	cfg.EnigmaAPI.APIKey = "test-key"
+	cfg.EnigmaAPI.Upload = false
+	hb, err := newHeartbeat(cfg)
+	if err != nil {
+		t.Fatalf("newHeartbeat: %v", err)
+	}
+	if hb == nil {
+		t.Fatal("newHeartbeat = nil with upload off, want a heartbeat sender")
+	}
+	if s, ok := hb.(*heartbeat.Sender); ok {
+		// Run closes the connection; cancelled before the first send, it sends nothing.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = s.Run(ctx)
+	}
+
+	cfg.EnigmaAPI.APIKey = ""
+	if hb, err := newHeartbeat(cfg); err != nil || hb != nil {
+		t.Errorf("newHeartbeat without an API key = %v, %v; want nil, nil", hb, err)
+	}
+}

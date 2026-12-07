@@ -1,0 +1,65 @@
+// Sensor health contract (B1CF-2337, B1CF-2338): the heartbeat a sensor sends on a timer and
+// the diagnostics upload an operator can request through it.
+//
+// This file is the source of truth. Enigma-Go-Sensor keeps a byte-identical copy. Change it
+// here first, then copy it over. Never reuse a field number.
+
+syntax = "proto3";
+
+package enigma.health.v1;
+
+option go_package = "EnigmaNetz/Enigma-Go-Sensor/internal/api/health";
+
+service SensorHealth {
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  // B1CF-2343 implements this; until then it returns UNIMPLEMENTED.
+  rpc UploadDiagnostics(stream DiagnosticsChunk) returns (UploadDiagnosticsResponse);
+}
+
+message HeartbeatRequest {
+  string api_key = 1;            // authentication, as uploads send it; never logged or published
+  string machine_uuid = 2;
+  string network_id = 3;
+  string sensor_version = 4;
+  string zeek_version = 5;
+  string os_name = 6;
+  string os_version = 7;
+  string architecture = 8;
+  uint64 uptime_seconds = 9;
+  string input_mode = 10;        // capture, pcap_ingest or azure_flow_logs
+  bool traffic_seen = 11;
+  map<string, uint32> error_counts = 12;  // capture, zeek, upload, buffer, diagnostics
+  uint32 buffered_files = 13;
+  uint64 buffered_bytes = 14;
+  bool diagnostics_allowed = 15;
+  string config = 16;            // allowlisted effective config as a JSON string
+}
+
+message HeartbeatResponse {
+  string status = 1;
+  int32 status_code = 2;         // same codes as uploads: 200, 410 invalid key, 503 key unverifiable, 500
+  string message = 3;
+  optional DiagnosticsRequest diagnostics_request = 4;  // empty until B1CF-2343
+}
+
+message DiagnosticsRequest {
+  string request_id = 1;
+}
+
+message DiagnosticsChunk {
+  oneof chunk {
+    DiagnosticsHeader header = 1;  // first message of the stream
+    bytes data = 2;
+  }
+}
+
+message DiagnosticsHeader {
+  string request_id = 1;
+  string api_key = 2;
+}
+
+message UploadDiagnosticsResponse {
+  string status = 1;
+  int32 status_code = 2;
+  string message = 3;
+}

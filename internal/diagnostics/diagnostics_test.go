@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -192,6 +193,63 @@ func TestDisallowed_LogsOnceAndSendsNothing(t *testing.T) {
 	}
 	if d := diagCount() - before; d != 0 {
 		t.Errorf("diagnostics count +%d, want 0", d)
+	}
+}
+
+// streamCountingClient is the real generated client with a count of upload streams opened.
+type streamCountingClient struct {
+	health.SensorHealthClient
+	mu      sync.Mutex
+	streams int
+}
+
+func (c *streamCountingClient) UploadDiagnostics(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[health.DiagnosticsChunk, health.UploadDiagnosticsResponse], error) {
+	c.mu.Lock()
+	c.streams++
+	c.mu.Unlock()
+	return c.SensorHealthClient.UploadDiagnostics(ctx, opts...)
+}
+
+func (c *streamCountingClient) Streams() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.streams
+}
+
+// With diagnostics off, neither a repeated nor a new request ID builds a bundle, opens an upload
+// stream or leaves anything in the temp directory.
+func TestDisallowed_BuildsNothingAndOpensNoStream(t *testing.T) {
+	captureLog(t)
+	tmp := t.TempDir()
+	// os.MkdirTemp("") reads TMPDIR on Unix and TMP/TEMP on Windows.
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
+	srv := heartbeattest.Start(t)
+	client := &streamCountingClient{SensorHealthClient: health.NewSensorHealthClient(srv.Conn(t))}
+	build := &fakeBuild{size: 1000}
+	h := NewWithClient(testConfig(false), client, Options{Build: build.build, Sleep: (&fakeSleep{}).sleep})
+
+	for _, id := range []string{"req-off", "req-off", "req-other"} {
+		h.Handle(context.Background(), id)
+		h.Wait()
+
+		if n := build.Calls(); n != 0 {
+			t.Errorf("after %s: Build called %d times with diagnostics off", id, n)
+		}
+		if n := client.Streams(); n != 0 {
+			t.Errorf("after %s: %d upload streams opened with diagnostics off", id, n)
+		}
+		if n := len(srv.Uploads()); n != 0 {
+			t.Errorf("after %s: server got %d uploads with diagnostics off", id, n)
+		}
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			t.Errorf("after %s: temp dir holds %s with diagnostics off", id, e.Name())
+		}
 	}
 }
 

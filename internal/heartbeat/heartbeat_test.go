@@ -482,6 +482,11 @@ func TestHeartbeat_HeartbeatFailureLoggedNotRetried(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
 	waitFor(t, "three heartbeats", func() bool { return len(srv.Requests()) >= 3 })
+	// The server records the third heartbeat before the sender reads the answer and logs it, so
+	// cancelling now could end Run before "Heartbeat accepted" is written.
+	waitFor(t, `"Heartbeat accepted" in the log after the third heartbeat`, func() bool {
+		return strings.Contains(logs.String(), "Heartbeat accepted")
+	})
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Run = %v, want nil when the context ends", err)

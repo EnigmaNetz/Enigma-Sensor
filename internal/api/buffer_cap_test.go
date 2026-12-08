@@ -251,9 +251,9 @@ func TestBufferStats_NoDirHoldsNothing(t *testing.T) {
 }
 
 func TestBufferStats_UnreadableDirIsAnError(t *testing.T) {
-	// A file where the directory should be cannot be listed, and that is not "does not exist"
+	// A buffer dir that cannot be listed is not "does not exist"
 	path := filepath.Join(t.TempDir(), "buffer")
-	require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
+	makeUnreadableBufferDir(t, path)
 
 	_, _, err := BufferStats(path)
 	require.Error(t, err)

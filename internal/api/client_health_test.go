@@ -75,9 +75,9 @@ func TestUploadLogs_ErrorCountNotOnCancel(t *testing.T) {
 
 func TestUploadLogs_ErrorCountBufferWriteFailure(t *testing.T) {
 	resetHealthCounts()
-	// The buffer directory is a file, so it cannot be created and the batch cannot be written.
+	// The buffer directory cannot be listed, so the batch cannot be written.
 	bufDir := filepath.Join(t.TempDir(), "buffer")
-	require.NoError(t, os.WriteFile(bufDir, []byte("x"), 0o600))
+	makeUnreadableBufferDir(t, bufDir)
 	mock := &mockPublishClient{uploadResponses: []uploadResponse{{err: status.Error(codes.Unavailable, "down")}}}
 	uploader := &LogUploader{client: mock, apiKey: "k", networkID: "n", retryCount: 1, retryDelay: time.Millisecond, bufferDir: bufDir}
 

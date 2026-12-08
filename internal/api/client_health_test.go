@@ -75,7 +75,7 @@ func TestUploadLogs_ErrorCountNotOnCancel(t *testing.T) {
 
 func TestUploadLogs_ErrorCountBufferWriteFailure(t *testing.T) {
 	resetHealthCounts()
-	// The buffer directory cannot be listed, so the batch cannot be written.
+	// The buffer directory cannot be listed or written to, so the flush and the write both fail.
 	bufDir := filepath.Join(t.TempDir(), "buffer")
 	makeUnreadableBufferDir(t, bufDir)
 	mock := &mockPublishClient{uploadResponses: []uploadResponse{{err: status.Error(codes.Unavailable, "down")}}}

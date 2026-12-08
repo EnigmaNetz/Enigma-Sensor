@@ -68,6 +68,37 @@ func TestServer_StoresAWholeUploadAndAnswersOK(t *testing.T) {
 	assert.Equal(t, "req-1", srv.Uploads()[0].RequestID)
 }
 
+// rawUpload streams one header on a raw wire path and returns the server's answer.
+func rawUpload(t *testing.T, srv *Server, method string) (*health.UploadDiagnosticsResponse, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := srv.Conn(t).NewStream(ctx, &health.SensorHealth_ServiceDesc.Streams[0], method)
+	require.NoError(t, err)
+	header := &health.DiagnosticsHeader{RequestId: "req-1", ApiKey: "key-req-1"}
+	if err := stream.SendMsg(&health.DiagnosticsChunk{Chunk: &health.DiagnosticsChunk_Header{Header: header}}); err != nil {
+		return nil, err
+	}
+	require.NoError(t, stream.CloseSend())
+	resp := &health.UploadDiagnosticsResponse{}
+	return resp, stream.RecvMsg(resp)
+}
+
+// The Publisher serves the upload as "uploadDiagnostics" (camelCase, like uploadRecords); the Go
+// method is still UploadDiagnostics. A raw stream on the wire path proves which path is served.
+func TestServer_ServesTheLowercaseUploadWirePath(t *testing.T) {
+	srv := Start(t)
+
+	resp, err := rawUpload(t, srv, "/enigma.health.v1.SensorHealth/uploadDiagnostics")
+	require.NoError(t, err)
+	assert.Equal(t, int32(200), resp.GetStatusCode())
+	require.Len(t, srv.Uploads(), 1)
+
+	_, err = rawUpload(t, srv, "/enigma.health.v1.SensorHealth/UploadDiagnostics")
+	assert.Equal(t, codes.Unimplemented, status.Code(err), "the old capitalized path is not served")
+	assert.Len(t, srv.Uploads(), 1)
+}
+
 func TestServer_AnswersQueuedUploadRepliesInOrder(t *testing.T) {
 	srv := Start(t)
 	c := health.NewSensorHealthClient(srv.Conn(t))

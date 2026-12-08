@@ -1,7 +1,7 @@
 // Package diagnostics serves a remote diagnostics request (B1CF-2344). When a heartbeat response
 // asks for a bundle and diagnostics.allow_remote_request is on, Handler builds the collect-logs
 // bundle without captures or Zeek output (always a .zip) on its own goroutine and streams it
-// through SensorHealth.UploadDiagnostics in 1 MiB chunks, retrying a failed upload up to 3 times.
+// through SensorHealth.uploadDiagnostics in 1 MiB chunks, retrying a failed upload up to 3 times.
 // Each request ID is served once per process, one bundle at a time, and the bundle is deleted
 // whatever the outcome. Every failure counts in the heartbeat's diagnostics error count.
 package diagnostics

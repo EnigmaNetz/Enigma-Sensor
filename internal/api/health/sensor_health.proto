@@ -11,9 +11,9 @@ package enigma.health.v1;
 option go_package = "EnigmaNetz/Enigma-Go-Sensor/internal/api/health";
 
 service SensorHealth {
-  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   // B1CF-2343 implements this; until then it returns UNIMPLEMENTED.
-  rpc UploadDiagnostics(stream DiagnosticsChunk) returns (UploadDiagnosticsResponse);
+  rpc uploadDiagnostics(stream DiagnosticsChunk) returns (UploadDiagnosticsResponse);
 }
 
 message HeartbeatRequest {

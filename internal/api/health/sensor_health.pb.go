@@ -550,8 +550,8 @@ const file_sensor_health_proto_rawDesc = "" +
 	"statusCode\x12\x18\n" +
 	"\amessage\x18\x03 \x01(\tR\amessage2\xcc\x01\n" +
 	"\fSensorHealth\x12T\n" +
-	"\tHeartbeat\x12\".enigma.health.v1.HeartbeatRequest\x1a#.enigma.health.v1.HeartbeatResponse\x12f\n" +
-	"\x11UploadDiagnostics\x12\".enigma.health.v1.DiagnosticsChunk\x1a+.enigma.health.v1.UploadDiagnosticsResponse(\x01B1Z/EnigmaNetz/Enigma-Go-Sensor/internal/api/healthb\x06proto3"
+	"\theartbeat\x12\".enigma.health.v1.HeartbeatRequest\x1a#.enigma.health.v1.HeartbeatResponse\x12f\n" +
+	"\x11uploadDiagnostics\x12\".enigma.health.v1.DiagnosticsChunk\x1a+.enigma.health.v1.UploadDiagnosticsResponse(\x01B1Z/EnigmaNetz/Enigma-Go-Sensor/internal/api/healthb\x06proto3"
 
 var (
 	file_sensor_health_proto_rawDescOnce sync.Once
@@ -579,10 +579,10 @@ var file_sensor_health_proto_depIdxs = []int32{
 	6, // 0: enigma.health.v1.HeartbeatRequest.error_counts:type_name -> enigma.health.v1.HeartbeatRequest.ErrorCountsEntry
 	2, // 1: enigma.health.v1.HeartbeatResponse.diagnostics_request:type_name -> enigma.health.v1.DiagnosticsRequest
 	4, // 2: enigma.health.v1.DiagnosticsChunk.header:type_name -> enigma.health.v1.DiagnosticsHeader
-	0, // 3: enigma.health.v1.SensorHealth.Heartbeat:input_type -> enigma.health.v1.HeartbeatRequest
-	3, // 4: enigma.health.v1.SensorHealth.UploadDiagnostics:input_type -> enigma.health.v1.DiagnosticsChunk
-	1, // 5: enigma.health.v1.SensorHealth.Heartbeat:output_type -> enigma.health.v1.HeartbeatResponse
-	5, // 6: enigma.health.v1.SensorHealth.UploadDiagnostics:output_type -> enigma.health.v1.UploadDiagnosticsResponse
+	0, // 3: enigma.health.v1.SensorHealth.heartbeat:input_type -> enigma.health.v1.HeartbeatRequest
+	3, // 4: enigma.health.v1.SensorHealth.uploadDiagnostics:input_type -> enigma.health.v1.DiagnosticsChunk
+	1, // 5: enigma.health.v1.SensorHealth.heartbeat:output_type -> enigma.health.v1.HeartbeatResponse
+	5, // 6: enigma.health.v1.SensorHealth.uploadDiagnostics:output_type -> enigma.health.v1.UploadDiagnosticsResponse
 	5, // [5:7] is the sub-list for method output_type
 	3, // [3:5] is the sub-list for method input_type
 	3, // [3:3] is the sub-list for extension type_name

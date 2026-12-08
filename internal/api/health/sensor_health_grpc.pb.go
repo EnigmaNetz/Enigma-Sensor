@@ -25,8 +25,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SensorHealth_Heartbeat_FullMethodName         = "/enigma.health.v1.SensorHealth/Heartbeat"
-	SensorHealth_UploadDiagnostics_FullMethodName = "/enigma.health.v1.SensorHealth/UploadDiagnostics"
+	SensorHealth_Heartbeat_FullMethodName         = "/enigma.health.v1.SensorHealth/heartbeat"
+	SensorHealth_UploadDiagnostics_FullMethodName = "/enigma.health.v1.SensorHealth/uploadDiagnostics"
 )
 
 // SensorHealthClient is the client API for SensorHealth service.
@@ -146,13 +146,13 @@ var SensorHealth_ServiceDesc = grpc.ServiceDesc{
 	HandlerType: (*SensorHealthServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
-			MethodName: "Heartbeat",
+			MethodName: "heartbeat",
 			Handler:    _SensorHealth_Heartbeat_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
-			StreamName:    "UploadDiagnostics",
+			StreamName:    "uploadDiagnostics",
 			Handler:       _SensorHealth_UploadDiagnostics_Handler,
 			ClientStreams: true,
 		},

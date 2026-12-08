@@ -1,5 +1,5 @@
 // Package heartbeat sends the sensor's health to the Publisher every minute (B1CF-2339) through
-// SensorHealth.Heartbeat (internal/api/health/sensor_health.proto): identity, input mode,
+// SensorHealth.heartbeat (internal/api/health/sensor_health.proto): identity, input mode,
 // whether the input saw traffic, error counts by category, the upload buffer's size, and the
 // allowlisted config. It runs on its own goroutine and connection, so a slow or failing
 // heartbeat never holds up capture, Zeek or uploads.
@@ -27,7 +27,7 @@ const (
 	DefaultFirstDelay = 10 * time.Second
 	// DefaultInterval is the time between heartbeats.
 	DefaultInterval = 60 * time.Second
-	// DefaultTimeout bounds one Heartbeat RPC.
+	// DefaultTimeout bounds one heartbeat RPC.
 	DefaultTimeout = 15 * time.Second
 )
 

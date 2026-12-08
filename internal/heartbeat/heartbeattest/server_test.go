@@ -30,6 +30,23 @@ func TestServer_AnswersOKWithNothingQueued(t *testing.T) {
 	assert.Equal(t, "ok", resp.GetMessage())
 }
 
+// The Publisher serves the RPC as "heartbeat" (camelCase, like uploadRecords); the Go method is
+// still Heartbeat. A raw call on the wire path proves which path the generated code serves.
+func TestServer_ServesTheLowercaseWirePath(t *testing.T) {
+	srv := Start(t)
+	conn := srv.Conn(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp := &health.HeartbeatResponse{}
+	require.NoError(t, conn.Invoke(ctx, "/enigma.health.v1.SensorHealth/heartbeat", &health.HeartbeatRequest{MachineUuid: "m1"}, resp))
+	assert.Equal(t, int32(200), resp.GetStatusCode())
+
+	err := conn.Invoke(ctx, "/enigma.health.v1.SensorHealth/Heartbeat", &health.HeartbeatRequest{MachineUuid: "m1"}, &health.HeartbeatResponse{})
+	assert.Equal(t, codes.Unimplemented, status.Code(err), "the old capitalized path is not served")
+	assert.Len(t, srv.Requests(), 1)
+}
+
 func TestServer_AnswersQueuedRepliesInOrderThenOK(t *testing.T) {
 	srv := Start(t)
 	c := health.NewSensorHealthClient(srv.Conn(t))

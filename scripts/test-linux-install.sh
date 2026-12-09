@@ -164,13 +164,32 @@ else
 fi
 
 # --- Shared container pieces ---------------------------------------------------
+# Runs first in every container. security.ubuntu.com is a set of servers that can
+# be out of step: apt can read an index on one that lists a package a stale one
+# then 404s, which failed installs at random. archive.ubuntu.com carries the same
+# -security pocket, so list it as a second source; apt tries it when a download
+# from the first fails. No-op on Debian images.
+APT_MIRROR_PRELUDE=$(cat <<'CONTAINER'
+if [ -f /etc/apt/sources.list ]; then
+  fallback=$(sed -n 's#^deb http://security.ubuntu.com/ubuntu#deb http://archive.ubuntu.com/ubuntu#p' /etc/apt/sources.list)
+  if [ -n "$fallback" ]; then
+    printf '%s\n' "$fallback" > /etc/apt/sources.list.d/ci-security-fallback.list
+  fi
+fi
+for f in /etc/apt/sources.list.d/*.sources; do
+  [ -e "$f" ] && sed -i 's#^URIs: http://security.ubuntu.com/ubuntu/$#& http://archive.ubuntu.com/ubuntu/#' "$f"
+done
+true
+CONTAINER
+)
+
 # The --add-host blackhole means any attempt to reach the OpenSUSE repository
 # fails outright. The container stays on the default network so apt can still
 # resolve the shared libraries from the distribution's own repositories.
 run_install_container() {
   local image="$1"
   shift
-  docker run --rm -i \
+  { printf '%s\n' "$APT_MIRROR_PRELUDE"; cat; } | docker run --rm -i \
     --add-host download.opensuse.org:127.0.0.1 \
     -e "ENIGMA_API_KEY=$TEST_API_KEY" \
     -e "ENIGMA_NETWORK_ID=$TEST_NETWORK_ID" \
@@ -604,7 +623,8 @@ out=$(docker run --rm -i \
   -e "ENIGMA_NETWORK_ID=$TEST_NETWORK_ID" \
   -e DEBIAN_FRONTEND=noninteractive \
   -v "$RELEASE_DIR:/release:ro" \
-  ubuntu:22.04 bash -s <<<"$ESCAPE_SCRIPT" 2>&1) || status=$?
+  ubuntu:22.04 bash -s <<<"$APT_MIRROR_PRELUDE
+$ESCAPE_SCRIPT" 2>&1) || status=$?
 if [ "$status" -ne 0 ]; then
   printf '%s\n' "$out"
   fail "escaping: container run completed" "docker run exited $status"
@@ -638,7 +658,8 @@ out=$(docker run --rm -i \
   -e "ENIGMA_NETWORK_ID=$TEST_NETWORK_ID" \
   -e DEBIAN_FRONTEND=noninteractive \
   -v "$RELEASE_DIR:/release:ro" \
-  ubuntu:22.04 bash -s <<<"$CNTRL_SCRIPT" 2>&1) || true
+  ubuntu:22.04 bash -s <<<"$APT_MIRROR_PRELUDE
+$CNTRL_SCRIPT" 2>&1) || true
 if [ "$(mark_value "$out" installer_exit)" != "0" ] && [ "$(mark_value "$out" config)" = "absent" ] \
   && grep -q 'contains control characters' <<<"$out"; then
   pass "escaping: a key with a control character is refused and no config is written"

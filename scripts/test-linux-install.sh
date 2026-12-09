@@ -164,10 +164,24 @@ else
 fi
 
 # --- Shared container pieces ---------------------------------------------------
-# Runs first in every container. Some security.ubuntu.com nodes 404 on packages
-# their own index lists, which failed installs at random. archive.ubuntu.com
-# carries the same -security pocket. No-op on Debian images.
-APT_MIRROR_PRELUDE='sed -i "s#http://security.ubuntu.com/ubuntu#http://archive.ubuntu.com/ubuntu#g" /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true'
+# Runs first in every container. security.ubuntu.com is a set of servers that can
+# be out of step: apt can read an index on one that lists a package a stale one
+# then 404s, which failed installs at random. archive.ubuntu.com carries the same
+# -security pocket, so list it as a second source; apt tries it when a download
+# from the first fails. No-op on Debian images.
+APT_MIRROR_PRELUDE=$(cat <<'CONTAINER'
+if [ -f /etc/apt/sources.list ]; then
+  fallback=$(sed -n 's#^deb http://security.ubuntu.com/ubuntu#deb http://archive.ubuntu.com/ubuntu#p' /etc/apt/sources.list)
+  if [ -n "$fallback" ]; then
+    printf '%s\n' "$fallback" > /etc/apt/sources.list.d/ci-security-fallback.list
+  fi
+fi
+for f in /etc/apt/sources.list.d/*.sources; do
+  [ -e "$f" ] && sed -i 's#^URIs: http://security.ubuntu.com/ubuntu/$#& http://archive.ubuntu.com/ubuntu/#' "$f"
+done
+true
+CONTAINER
+)
 
 # The --add-host blackhole means any attempt to reach the OpenSUSE repository
 # fails outright. The container stays on the default network so apt can still

@@ -142,7 +142,7 @@ func collectWith(outName string, src sources, opts options) (size int64, retErr 
 	// entrypoint maps it to SENSOR_ENIGMA_API_API_KEY, but a process started
 	// another way (docker exec) sees only the original.
 	envKey := os.Getenv("ENIGMA_API_KEY")
-	red := newRedactor(envKey)
+	var red *redactor
 	var configBlob *archiveBlob
 
 	var notes strings.Builder

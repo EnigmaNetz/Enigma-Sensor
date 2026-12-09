@@ -444,7 +444,13 @@ if [ "$3" != lts ]; then
   dpkg-deb --build /tmp/zeek-meta /tmp/zeek-meta.deb >/dev/null
   old_debs="\$old_debs /tmp/zeek-meta.deb"
 fi
-apt-get install -y --no-install-recommends \$old_debs /tmp/enigma-sensor-old.deb >/dev/null
+# An Ubuntu publication reaches its archive servers at different times, so the lists can name
+# a .deb the server answering the download does not have yet (404). Refetch and try again.
+n=1
+until apt-get install -y --no-install-recommends \$old_debs /tmp/enigma-sensor-old.deb >/dev/null; do
+  [ \$n -lt 3 ] || exit 100
+  n=\$((n + 1)); sleep 10; apt-get update >/dev/null
+done
 if [ "$3" != lts ]; then
   apt-mark auto zeek-core zeekctl zeek-client >/dev/null
   . /etc/os-release
@@ -699,7 +705,12 @@ RESET_RE="(^| )reset-failed $UNIT_RE"
 echo "=== Phase 9: dpkg -i with no config on ubuntu:24.04 (faked systemd) ==="
 DPKG_ONLY_SCRIPT="$FAKE_SYSTEMD_SETUP"$(cat <<'CONTAINER'
 
-apt-get install -y --no-install-recommends tcpdump libpcap0.8t64 libssl3t64 libmaxminddb0 libzmq5 libkrb5-3 >/dev/null
+# Retried after a fresh apt-get update for the same reason as old_host_setup.
+n=1
+until apt-get install -y --no-install-recommends tcpdump libpcap0.8t64 libssl3t64 libmaxminddb0 libzmq5 libkrb5-3 >/dev/null; do
+  [ $n -lt 3 ] || break
+  n=$((n + 1)); sleep 10; apt-get update >/dev/null
+done
 if [ -e /etc/enigma-sensor/config.json ]; then echo "MARK config=present"; else echo "MARK config=absent"; fi
 dpkg -i /release/*.deb
 echo "MARK dpkg_exit=$?"

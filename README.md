@@ -485,6 +485,16 @@ is missing or does not parse, it falls back to `/var/log/enigma-sensor` and
 On Linux and macOS the archive is readable only by the user who ran it; on Windows it takes the
 permissions of the folder it is written to. `collect-logs` refuses to overwrite an existing file.
 
+### Remote diagnostics request
+
+`diagnostics.allow_remote_request` is off by default. When it is on, Enigma AI can ask for a
+diagnostics bundle through the heartbeat. The sensor then builds the same bundle as `collect-logs`,
+minus captures and Zeek output (nothing under `capture.output_dir`), always as a `.zip`, and uploads
+it once per request, retrying a failed upload up to 3 times (after 30, 60 and 120 seconds). The
+bundle is deleted afterwards, whether or not it was sent. A bundle over 100 MB is not sent. Every
+failure counts as a diagnostics error in the heartbeat. When the setting is off, the sensor logs
+the request once and sends nothing.
+
 ---
 
 ## License

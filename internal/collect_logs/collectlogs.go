@@ -70,6 +70,26 @@ func CollectLogs(outName string) (int64, error) {
 	return collect(outName, defaultSources())
 }
 
+// RemoteBundleExt is the remote diagnostics bundle's extension on every platform: the
+// Publisher stores it as a .zip.
+const RemoteBundleExt = ".zip"
+
+// CollectRemoteBundle writes the remote diagnostics bundle (B1CF-2344) to outName: the same
+// content as CollectLogs without the captures directory (and so without Zeek output), always
+// as a zip archive. It returns the size of the written archive in bytes.
+func CollectRemoteBundle(outName string) (int64, error) {
+	return collectWith(outName, defaultSources(), options{skipCaptures: true, zip: true})
+}
+
+// options varies what collect gathers and how it writes it. The zero value is collect-logs.
+type options struct {
+	// skipCaptures leaves out capture.output_dir (captures and Zeek output) and its install
+	// fallback.
+	skipCaptures bool
+	// zip writes a zip archive whatever the platform's default archive format.
+	zip bool
+}
+
 func defaultSources() sources {
 	src := sources{configPaths: config.Paths(runtime.GOOS)}
 	if wd, err := os.Getwd(); err == nil {
@@ -94,7 +114,11 @@ func defaultSources() sources {
 	return src
 }
 
-func collect(outName string, src sources) (size int64, retErr error) {
+func collect(outName string, src sources) (int64, error) {
+	return collectWith(outName, src, options{})
+}
+
+func collectWith(outName string, src sources, opts options) (size int64, retErr error) {
 	// Never overwrite or follow an existing file: the archive is created
 	// exclusively, and a failed run must not delete what was already there.
 	if _, err := os.Lstat(outName); err == nil {
@@ -168,16 +192,23 @@ func collect(outName string, src sources) (size int64, retErr error) {
 		fmt.Fprintf(&notes, "service logs: %s\n", src.serviceLogDir)
 		g.addDir(src.serviceLogDir, "service-logs", "", red)
 	}
-	dir := src.resolve(captureDir)
-	if !captureFromConfig {
-		dir = orInstallDir(dir, src.installCaptureDir)
+	if opts.skipCaptures {
+		fmt.Fprintf(&notes, "captures: not included (remote diagnostics bundle)\n")
+	} else {
+		dir := src.resolve(captureDir)
+		if !captureFromConfig {
+			dir = orInstallDir(dir, src.installCaptureDir)
+		}
+		fmt.Fprintf(&notes, "captures: %s\n", dir)
+		g.addTree(dir, "captures")
 	}
-	fmt.Fprintf(&notes, "captures: %s\n", dir)
-	g.addTree(dir, "captures")
 
 	// gatheredBytes counts only real diagnostic content gathered from disk.
 	// The generated blobs are deliberately excluded: they are always present
 	// and would mask an otherwise empty bundle.
+	if g.gatheredBytes == 0 && opts.skipCaptures {
+		return 0, fmt.Errorf("no diagnostic content found: no config file or logs.\n%s", notes.String())
+	}
 	if g.gatheredBytes == 0 {
 		return 0, fmt.Errorf("no diagnostic content found: no config file, logs, or captures.\n%sRun collect-logs as the user the sensor runs as (root or Administrator), or from the sensor's working directory", notes.String())
 	}
@@ -192,7 +223,11 @@ func collect(outName string, src sources) (size int64, retErr error) {
 		archiveBlob{Name: "collect-logs.txt", Content: notes.String()},
 	)
 
-	written, err := writeArchive(outName, g.entries, blobs)
+	write := writeArchive
+	if opts.zip {
+		write = writeZipArchive
+	}
+	written, err := write(outName, g.entries, blobs)
 	if err != nil {
 		return 0, fmt.Errorf("failed to write archive %s: %w", outName, err)
 	}

@@ -131,6 +131,22 @@ func TestApplyEnvOverrides_BoolFalse(t *testing.T) {
 	}
 }
 
+// diagnostics.allow_remote_request is off by default and can be turned on locally (B1CF-2344).
+func TestApplyEnvOverrides_DiagnosticsAllowRemoteRequest(t *testing.T) {
+	cfg := newBaseConfig()
+	if cfg.Diagnostics.AllowRemoteRequest {
+		t.Fatal("diagnostics.allow_remote_request is on by default")
+	}
+	t.Setenv("SENSOR_DIAGNOSTICS_ALLOW_REMOTE_REQUEST", "true")
+
+	if err := ApplyEnvOverrides(&cfg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.Diagnostics.AllowRemoteRequest {
+		t.Error("expected Diagnostics.AllowRemoteRequest to be true")
+	}
+}
+
 func TestApplyEnvOverrides_NestedWithUnderscoresInBothNames(t *testing.T) {
 	tests := []struct {
 		name     string

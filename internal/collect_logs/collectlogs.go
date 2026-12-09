@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 )
@@ -137,13 +138,23 @@ func collectWith(outName string, src sources, opts options) (size int64, retErr 
 	g := &gatherer{seen: map[string]bool{}}
 	logDir, logPrefix, captureDir := defaultLogDir, "", defaultCaptureDir
 	logFromConfig, captureFromConfig := false, false
-	red := newRedactor()
+	// ENIGMA_API_KEY is the Docker image's legacy name for the key; the
+	// entrypoint maps it to SENSOR_ENIGMA_API_API_KEY, but a process started
+	// another way (docker exec) sees only the original.
+	envKey := os.Getenv("ENIGMA_API_KEY")
+	var red *redactor
 	var configBlob *archiveBlob
 
 	var notes strings.Builder
 	configPath, err := config.FindPath(src.resolveAll(src.configPaths))
 	if err != nil {
 		fmt.Fprintf(&notes, "config: none found (tried %s)\n", strings.Join(src.configPaths, ", "))
+		var cfg config.Config
+		if envJSON, ok := effectiveConfig(nil, &cfg); ok {
+			fmt.Fprintf(&notes, "config.json: built from SENSOR_* environment variables; no config file was used\n")
+			configBlob = &archiveBlob{Name: "config.json", Content: string(envJSON)}
+		}
+		red = newRedactor(envKey, cfg.EnigmaAPI.APIKey)
 	} else {
 		fmt.Fprintf(&notes, "config: %s\n", configPath)
 		data, readErr := os.ReadFile(filepath.Clean(configPath))
@@ -151,9 +162,13 @@ func collectWith(outName string, src sources, opts options) (size int64, retErr 
 			fmt.Fprintf(&notes, "config not archived: %v\n", readErr)
 		}
 		cfg, keys := readConfigLoosely(data)
-		red = newRedactor(keys...)
+		red = newRedactor(append(keys, envKey)...)
 		if readErr == nil {
 			if masked, ok := redactConfig(data); ok {
+				if effective, changed := effectiveConfig(data, nil); changed {
+					fmt.Fprintf(&notes, "config.json: effective config, the file's values with SENSOR_* environment overrides applied\n")
+					masked = effective
+				}
 				configBlob = &archiveBlob{Name: "config.json", Content: string(masked)}
 				g.gatheredBytes += int64(len(masked))
 			} else {
@@ -302,6 +317,36 @@ func readConfigLoosely(data []byte) (config.Config, []string) {
 	keys := append(apiKeysIn(data), cfg.EnigmaAPI.APIKey)
 	_ = config.ApplyEnvOverrides(&cfg)
 	return cfg, append(keys, cfg.EnigmaAPI.APIKey)
+}
+
+// effectiveConfig returns the config the sensor runs with, secrets masked, as
+// JSON: the file's values (data, none when nil) with SENSOR_* overrides applied
+// the way config.LoadConfig applies them. ok is false when the environment
+// changes nothing, or the content cannot be read as a config, so the caller
+// keeps the masked file as is. If out is not nil it receives the effective
+// config, key unmasked, for building a redactor.
+func effectiveConfig(data []byte, out *config.Config) (masked []byte, ok bool) {
+	var fileCfg config.Config
+	if data != nil && json.Unmarshal(data, &fileCfg) != nil {
+		return nil, false
+	}
+	cfg := fileCfg
+	if err := config.ApplyEnvOverrides(&cfg); err != nil {
+		return nil, false
+	}
+	if out != nil {
+		*out = cfg
+	}
+	if reflect.DeepEqual(cfg, fileCfg) {
+		return nil, false
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, false
+	}
+	// Masks by structure, so a key that exists only in the environment is
+	// masked like one read from the file.
+	return redactConfig(raw)
 }
 
 // gatherer collects archive entries, skipping files it already has.

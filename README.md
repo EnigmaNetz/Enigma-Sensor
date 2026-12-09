@@ -466,10 +466,13 @@ enigma-sensor collect-logs
 the current directory. Run it as root (`sudo`) or from an administrator prompt, and send the archive
 to Enigma AI support. It contains:
 
-- the config file the sensor loads, found in the same order the sensor uses (see
-  [Configuration](#configuration)). Every text value under `enigma_api` except `server` and
-  `ca_cert_file` is masked with `*`, whatever the key is called. A config that is not valid JSON is
-  left out, because its key cannot be located; `collect-logs.txt` says so;
+- `config.json`, the sensor's effective config: the file it loads, found in the same order the
+  sensor uses (see [Configuration](#configuration)), with any `SENSOR_*` environment overrides
+  applied, as Docker sensors use. With no file but env-supplied settings, it is built from those
+  alone. Secrets are masked, including a key that exists only in the environment. Every text value
+  under `enigma_api` except `server` and `ca_cert_file` is masked with `*`, whatever the key is
+  called. A config that is not valid JSON is left out, because its key cannot be located;
+  `collect-logs.txt` says so;
 - the sensor log named by `logging.file` and its rotated backups (decompressed);
 - on Windows, the service log in `C:\ProgramData\EnigmaSensor\logs`;
 - everything under `capture.output_dir`;

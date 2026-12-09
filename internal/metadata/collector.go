@@ -111,6 +111,29 @@ func GenerateMetadata(networkID string, captureInterface string) map[string]stri
 	return metadata
 }
 
+// SensorIdentity is what identifies this sensor and its software, without host addresses: the
+// same values GenerateMetadata sends with uploads, for the heartbeat.
+type SensorIdentity struct {
+	MachineID     string
+	SensorVersion string
+	OSName        string
+	OSVersion     string
+	Architecture  string
+	ZeekVersion   string // "" when Zeek cannot be found or run
+}
+
+// Identity returns this sensor's identity.
+func Identity() SensorIdentity {
+	return SensorIdentity{
+		MachineID:     generateMachineID(),
+		SensorVersion: version.Version,
+		OSName:        runtime.GOOS,
+		OSVersion:     getOSVersion(),
+		Architecture:  runtime.GOARCH,
+		ZeekVersion:   getZeekVersion(),
+	}
+}
+
 // generateMachineID creates SHA256 hash of primary MAC address with salt
 func generateMachineID() string {
 	macAddr := getPrimaryMACAddress()

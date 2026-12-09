@@ -162,7 +162,7 @@ CI runs in GitHub Actions.
 | `pr-build-artifacts.yml` | PR labelled `build:windows`, `build:linux`, `build:macos` or `build:all` | Builds installers and binaries as workflow artifacts (kept 7 days) |
 | `update-label.yml` | Every PR into `main` | Fails unless the PR has exactly one of `update:optional`, `update:recommended` or `update:security` (see [Release](#release)) |
 | `go-build-release.yml` | Any tag push | Fails if the tag does not match `internal/version/version.go`, creates a draft GitHub Release with notes from `scripts/release-notes.sh`, builds everything and attaches it, uploads `SHA256SUMS` and a build provenance attestation for each asset, then publishes the release |
-| `proto-drift.yml` | Push to `main`, every PR into `main` | Fails if `internal/api/ingest/sensor_records.proto` differs from Enigma-Publisher's copy on `stage`, read with a scoped GitHub App token |
+| `proto-drift.yml` | Push to `main`, every PR into `main` | Fails if `internal/api/ingest/sensor_records.proto` or `internal/api/health/sensor_health.proto` differs from Enigma-Publisher's copy on `stage`, read with a scoped GitHub App token |
 | `docker-publish.yml` | `v*` tag push | Fails if the tag does not match `version.go`, then builds and pushes `ghcr.io/enigmanetz/enigma-sensor` tagged with the version, `major.minor`, `major` and `latest` |
 
 `pr-build-artifacts.yml` and `go-build-release.yml` both call `build-artifacts-reusable.yml`. There is
@@ -182,6 +182,18 @@ protoc -I internal/api/ingest \
   --go_out=internal/api/ingest --go_opt=paths=source_relative \
   --go-grpc_out=internal/api/ingest --go-grpc_opt=paths=source_relative \
   sensor_records.proto
+```
+
+### The heartbeat contract
+
+`internal/api/health/sensor_health.proto` is a byte-identical copy of Enigma-Publisher's
+`sensor_health.proto` (B1CF-2338). Regenerate it the same way, from its own directory:
+
+```sh
+protoc -I internal/api/health \
+  --go_out=internal/api/health --go_opt=paths=source_relative \
+  --go-grpc_out=internal/api/health --go-grpc_opt=paths=source_relative \
+  sensor_health.proto
 ```
 
 `internal/records/records_test.go` checks that Zeek's JSON logs map to the values the

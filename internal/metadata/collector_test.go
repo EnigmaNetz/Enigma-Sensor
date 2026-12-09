@@ -245,3 +245,30 @@ func TestRunZeekVersion_PassesEnv(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "zeek version from-runtime\n", string(out))
 }
+
+func TestIdentity_MatchesUploadMetadata(t *testing.T) {
+	stubZeek(t,
+		func() (zeekruntime.Runtime, error) { return bundled, nil },
+		func(zeekruntime.Runtime) ([]byte, error) { return []byte("zeek version 8.0.10\n"), nil })
+
+	id := Identity()
+	md := GenerateMetadata("Test-Network-07", "any")
+
+	assert.Len(t, id.MachineID, 64)
+	assert.Equal(t, md["machine_id"], id.MachineID)
+	assert.Equal(t, md["sensor_version"], id.SensorVersion)
+	assert.Equal(t, md["os_name"], id.OSName)
+	assert.Equal(t, md["os_version"], id.OSVersion)
+	assert.Equal(t, md["architecture"], id.Architecture)
+	assert.Equal(t, runtime.GOOS, id.OSName)
+	assert.Equal(t, runtime.GOARCH, id.Architecture)
+	assert.Equal(t, "8.0.10", id.ZeekVersion)
+}
+
+func TestIdentity_ZeekVersionEmptyWhenZeekCannotBeFound(t *testing.T) {
+	stubZeek(t,
+		func() (zeekruntime.Runtime, error) { return zeekruntime.Runtime{}, errors.New("not found") },
+		func(zeekruntime.Runtime) ([]byte, error) { t.Fatal("zeek must not run"); return nil, nil })
+
+	assert.Empty(t, Identity().ZeekVersion)
+}

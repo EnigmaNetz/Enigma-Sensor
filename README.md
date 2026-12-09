@@ -286,6 +286,7 @@ Invalid values stop the sensor at startup with a message naming the field. The p
 | `logging.max_backups` | `5` | Rotated logs to keep (1 to 10) |
 | `pcap_ingest.*` | disabled | Offline PCAP processing, see below |
 | `azure_flow_logs.*` | disabled | Azure VNet flow log reading, see below |
+| `diagnostics.allow_remote_request` | `false` | Let Enigma request a diagnostics bundle from this sensor. The sensor reports this setting in its heartbeat; it cannot be turned on remotely |
 
 ### Environment variable overrides
 

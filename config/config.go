@@ -139,6 +139,16 @@ type Config struct {
 		// StateFile records how far each flow log has been read (default: logs/flowlogs-state.json)
 		StateFile string `json:"state_file"`
 	} `json:"azure_flow_logs"`
+
+	// Diagnostics controls the remote diagnostics bundle (B1CF-2337)
+	Diagnostics DiagnosticsConfig `json:"diagnostics"`
+}
+
+// DiagnosticsConfig is the diagnostics section of the config.
+type DiagnosticsConfig struct {
+	// AllowRemoteRequest lets Enigma request a diagnostics bundle from this sensor through the
+	// heartbeat (default: false). The heartbeat reports this setting; it cannot be changed remotely.
+	AllowRemoteRequest bool `json:"allow_remote_request"`
 }
 
 // CaptureEnabled reports whether live packet capture runs. Unset means it does.

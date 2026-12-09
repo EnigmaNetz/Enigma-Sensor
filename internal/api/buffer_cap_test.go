@@ -223,3 +223,39 @@ func TestFreeDiskBytes_ReadsTheRealVolume(t *testing.T) {
 	require.NoError(t, err)
 	assert.Positive(t, free)
 }
+
+func TestBufferStats_CountsOnlyBufferedPayloads(t *testing.T) {
+	dir := t.TempDir()
+	writeBuffered(t, dir, "buf_20260101T000000Z_1.rec", 40)
+	writeBuffered(t, dir, "buf_20260101T000001Z_2.bin", 25)
+	writeBuffered(t, dir, "buf_20260101T000002Z_3.rec.tmp", 99) // still being written
+	writeBuffered(t, dir, "notes.txt", 7)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "sub.rec"), 0o700))
+
+	files, size, err := BufferStats(dir)
+	require.NoError(t, err)
+	assert.Equal(t, 2, files)
+	assert.Equal(t, int64(65), size)
+}
+
+func TestBufferStats_NoDirHoldsNothing(t *testing.T) {
+	files, size, err := BufferStats("")
+	require.NoError(t, err)
+	assert.Zero(t, files)
+	assert.Zero(t, size)
+
+	files, size, err = BufferStats(filepath.Join(t.TempDir(), "not-created-yet"))
+	require.NoError(t, err, "a buffer dir that does not exist yet is empty, not an error")
+	assert.Zero(t, files)
+	assert.Zero(t, size)
+}
+
+func TestBufferStats_UnreadableDirIsAnError(t *testing.T) {
+	// A buffer dir that cannot be listed is not "does not exist"
+	path := filepath.Join(t.TempDir(), "buffer")
+	makeUnreadableBufferDir(t, path)
+
+	_, _, err := BufferStats(path)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read buffer dir")
+}

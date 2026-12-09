@@ -16,7 +16,13 @@ import (
 
 	globalConfig "EnigmaNetz/Enigma-Go-Sensor/config"
 	"EnigmaNetz/Enigma-Go-Sensor/internal/capture/common"
+	"EnigmaNetz/Enigma-Go-Sensor/internal/healthcount"
 )
+
+// openLive opens one device for multi-interface capture; tests replace it.
+var openLive = func(device string) (*pcap.Handle, error) {
+	return pcap.OpenLive(device, 65536, true, pcap.BlockForever)
+}
 
 // NpcapCapturer implements packet capture using Npcap library with promiscuous mode
 type NpcapCapturer struct {
@@ -193,7 +199,7 @@ func (c *NpcapCapturer) captureMultipleInterfaces(ctx context.Context, devices [
 	// Start capture on each interface
 	for _, device := range devices {
 		go func(devName, devDesc string) {
-			handle, err := pcap.OpenLive(devName, 65536, true, pcap.BlockForever)
+			handle, err := openLive(devName)
 			if err != nil {
 				log.Printf("[capture] Failed to open device %s: %v", devName, err)
 				errorChan <- err
@@ -273,8 +279,10 @@ func (c *NpcapCapturer) captureMultipleInterfaces(ctx context.Context, devices [
 			packetCount++
 
 		case err := <-errorChan:
-			// Log error but don't fail - other interfaces might work
+			// Log error but don't fail - other interfaces might work. The capture goes on, so
+			// RunSensor never sees this error: count each failed interface for the heartbeat here.
 			log.Printf("[capture] Interface error (continuing): %v", err)
+			healthcount.Inc(healthcount.Capture)
 		}
 	}
 }

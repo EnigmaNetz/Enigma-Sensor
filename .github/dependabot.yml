@@ -1,6 +1,7 @@
 # Keeps the github-actions ecosystem current in the steady state. Scans
 # .github/workflows/*.yml (and any in-repo composite actions), opening grouped
-# PRs when new versions land.
+# PRs when new versions land. The docker entry bumps the TruffleHog image the
+# secret scan runs.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -13,5 +14,14 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+    commit-message:
+      prefix: "ci"
+
+  - package-ecosystem: "docker"
+    directory: "/.github/actions/trufflehog"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    labels: ["update:optional"]  # CI-only change; update-label.yml needs one
     commit-message:
       prefix: "ci"
